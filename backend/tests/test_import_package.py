@@ -6,7 +6,14 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.main import app
-from app.models import CodeStatus, EventStatus, RedemptionCode, Winner, WinnerCertificate
+from app.models import (
+    CodeStatus,
+    EventStatus,
+    NotificationJob,
+    RedemptionCode,
+    Winner,
+    WinnerCertificate,
+)
 from tests.conftest import test_engine
 from tests.test_phase2 import create_event
 
@@ -239,6 +246,58 @@ def test_zero_quota_winner_cannot_redeem() -> None:
     )
     assert submission.status_code == 409
     assert submission.json()["error"]["code"] == "quota_exhausted"
+
+
+def test_certificate_only_winners_get_dedicated_notification() -> None:
+    event_id = create_event()
+    package = build_zip(
+        {
+            "winners.csv": winner_csv(
+                [["张三", "zhangsan@example.com", ""], ["李四", "lisi@example.com", "100"]]
+            )
+        }
+    )
+    assert post_import(event_id, "confirm", "z.zip", package).status_code == 201
+
+    with Session(test_engine) as session:
+        jobs = session.scalars(
+            select(NotificationJob).order_by(NotificationJob.winner_id, NotificationJob.id)
+        ).all()
+        by_winner: dict[str, list[NotificationJob]] = {}
+        winners_by_id = dict(
+            session.execute(select(Winner.id, Winner.name).where(Winner.event_id == event_id)).all()
+        )
+        for job in jobs:
+            by_winner.setdefault(winners_by_id[job.winner_id], []).append(job)
+        # Certificate-only winner -> certificate_issued, redeemable -> code_issued;
+        # both variants queue email + webhook jobs with rendered HTML.
+        zhang = by_winner["张三"]
+        li = by_winner["李四"]
+        assert {job.event_type for job in zhang} == {"certificate_issued"}
+        assert {job.event_type for job in li} == {"code_issued"}
+        assert {job.channel.value for job in zhang} == {"email", "webhook"}
+        assert all(job.html_rendered and "/certificates?code=" in job.html_rendered for job in zhang if job.channel.value == "email")
+        assert all("certificates_url" not in job.text_rendered for job in zhang)
+
+    # Resending a certificate-only winner keeps the dedicated template.
+    listed = client.get(f"/api/admin/events/{event_id}/winners", headers=ADMIN).json()
+    cert_only_id = next(row["id"] for row in listed if row["name"] == "张三")
+    response = client.post(
+        f"/api/admin/winners/{cert_only_id}/notifications/resend",
+        headers=ADMIN,
+        json={"channels": ["email"]},
+    )
+    assert response.status_code == 201
+    with Session(test_engine) as session:
+        resent = session.scalars(
+            select(NotificationJob).where(
+                NotificationJob.winner_id == cert_only_id,
+                NotificationJob.event_type == "certificate_issued",
+            )
+        ).all()
+        assert len(resent) == 3  # original email + webhook plus the resend
+    # The winner listing still surfaces mail/webhook statuses for this variant.
+    assert all(row["email_notification_status"] == "pending" for row in listed)
 
 
 def test_winner_batch_operations() -> None:

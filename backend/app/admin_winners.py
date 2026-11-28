@@ -25,6 +25,7 @@ from .models import (
     Winner,
 )
 from .notifications import (
+    certificate_issued_context,
     code_issued_context,
     create_notification_jobs,
     render_html_template,
@@ -299,7 +300,7 @@ def issue_winner(
     external_id: str | None,
     award_name: str | None = None,
 ) -> Winner:
-    """创建获奖人、签发兑换码并排发 code_issued 通知。调用方负责 commit。"""
+    """创建获奖人、签发兑换码并排发通知。调用方负责 commit。"""
     identity_key = f"external:{external_id}" if external_id else f"email:{email}"
     if db.scalar(
         select(Winner.id).where(
@@ -308,7 +309,13 @@ def issue_winner(
     ):
         fail(409, "winner_exists", "该获奖人在当前比赛中已存在")
     code_value = generate_codes(db, 1)[0]
-    text_template, html_template = template_content(db, "code_issued")
+    # Certificate-only winners (quota 0) get the dedicated certificate email
+    # with the certificates page link instead of redemption wording.
+    if quota > 0:
+        event_type = "code_issued"
+    else:
+        event_type = "certificate_issued"
+    text_template, html_template = template_content(db, event_type)
     winner = Winner(
         event_id=event.id,
         identity_key=identity_key,
@@ -328,12 +335,15 @@ def issue_winner(
         status=CodeStatus.ISSUED,
     )
     db.add(code)
-    context = code_issued_context(winner, code_value, event)
+    if event_type == "code_issued":
+        context = code_issued_context(winner, code_value, event)
+    else:
+        context = certificate_issued_context(winner, code_value, event)
     text_rendered = render_template(text_template, context)
     html_rendered = render_html_template(html_template, context)
     create_notification_jobs(
         db,
-        event_type="code_issued",
+        event_type=event_type,
         text_rendered=text_rendered,
         winner_email=winner.email,
         html_rendered=html_rendered,
@@ -410,9 +420,15 @@ def winner_rows(db: Session, event_id: int, *, include_claims: bool = False) -> 
     )
     rows = db.execute(statement).all()
     winner_ids = [winner.id for winner, _, _ in rows]
+    # The mail/webhook status columns reflect whichever code email the winner
+    # received: code_issued for redeemable winners, certificate_issued for
+    # certificate-only (quota 0) ones.
     jobs = db.scalars(
         select(NotificationJob)
-        .where(NotificationJob.winner_id.in_(winner_ids), NotificationJob.event_type == "code_issued")
+        .where(
+            NotificationJob.winner_id.in_(winner_ids),
+            NotificationJob.event_type.in_(("code_issued", "certificate_issued")),
+        )
         .order_by(NotificationJob.created_at.desc(), NotificationJob.id.desc())
     ).all() if winner_ids else []
     statuses: dict[tuple[int, str], NotificationStatus] = {}
@@ -483,13 +499,20 @@ def resend_winner_notification(
             "所选通知渠道尚未配置",
             {"channels": unavailable},
         )
-    text_template, html_template = template_content(db, "code_issued")
-    context = code_issued_context(winner, code.code, event)
+    # Resend the same variant the winner originally received: certificate-only
+    # winners get the certificate email, redeemable ones the code email.
+    if code.quota > 0:
+        event_type = "code_issued"
+        context = code_issued_context(winner, code.code, event)
+    else:
+        event_type = "certificate_issued"
+        context = certificate_issued_context(winner, code.code, event)
+    text_template, html_template = template_content(db, event_type)
     text_rendered = render_template(text_template, context)
     html_rendered = render_html_template(html_template, context)
     jobs = [
         NotificationJob(
-            event_type="code_issued",
+            event_type=event_type,
             channel=channel,
             winner_id=winner.id,
             destination=settings.webhook_url

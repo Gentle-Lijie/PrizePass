@@ -23,6 +23,7 @@ from .models import (
 
 EVENT_TYPES = (
     "code_issued",
+    "certificate_issued",
     "redemption_submitted",
     "redemption_ready",
     "redemption_picked_up",
@@ -34,6 +35,7 @@ EVENT_TYPES = (
 
 DEFAULT_RECIPIENTS = {
     "code_issued": NotificationRecipient.WINNER,
+    "certificate_issued": NotificationRecipient.WINNER,
     "redemption_submitted": NotificationRecipient.OPERATIONS,
     "redemption_ready": NotificationRecipient.WINNER,
     "redemption_picked_up": NotificationRecipient.OPERATIONS,
@@ -57,7 +59,8 @@ def default_routing_rules() -> list[tuple[str, NotificationChannel, Notification
     return rules
 
 DEFAULT_TEMPLATES = {
-    "code_issued": "{{winner_name}}，恭喜你在 {{event_name}} 中获得 {{award_name}}。你的兑换码是 {{code}}，可用额度为 {{quota}}。请于 {{deadline}} 前访问 {{redemption_url}} 完成兑换。自提地点：{{pickup_location}}。{{pickup_instructions}}",
+    "code_issued": "{{winner_name}}，恭喜你在 {{event_name}} 中获得 {{award_name}}。你的兑换码是 {{code}}，可用额度为 {{quota}}。请于 {{deadline}} 前访问 {{redemption_url}} 完成兑换。自提地点：{{pickup_location}}。{{pickup_instructions}} 你的获奖证书也会在同一平台发布，届时可凭同一兑换码在 {{certificates_url}} 下载。",
+    "certificate_issued": "{{winner_name}}，恭喜你在 {{event_name}} 中获得 {{award_name}}。你的获奖证书已就绪，下载码 {{code}}（本次无需兑换奖品，此码仅用于下载证书）。请访问 {{certificates_url}} 查看并下载你的证书 PDF；如暂未显示请稍后再来查看。",
     "redemption_submitted": "{{winner_name}} 已提交兑换单 {{order_no}}：{{items_summary}}。总抵扣 {{total_redeem_value}}，未使用额度 {{unused_quota}}，状态：{{status}}。",
     "redemption_ready": "{{winner_name}}，兑换单 {{order_no}} 已备货，请前往 {{pickup_location}} 领取。{{pickup_instructions}}",
     "redemption_picked_up": "兑换单 {{order_no}} 已领取。获奖人：{{winner_name}}；奖品：{{items_summary}}；状态：{{status}}。",
@@ -90,7 +93,17 @@ DEFAULT_HTML_TEMPLATES = {
         "<p>兑换码：<strong style=\"font-size:22px;color:#2563eb\">{{code}}</strong><br>"
         "可用额度：{{quota}}<br>截止时间：{{deadline}}</p>"
         "<p><a href=\"{{redemption_url}}\" style=\"display:inline-block;padding:12px 20px;background:#2563eb;color:#fff;text-decoration:none;border-radius:8px\">前往兑换</a></p>"
-        "<p>自提地点：{{pickup_location}}<br>{{pickup_instructions}}</p>",
+        "<p>自提地点：{{pickup_location}}<br>{{pickup_instructions}}</p>"
+        "<p style=\"margin-top:20px;padding-top:16px;border-top:1px solid #e2e8f0;font-size:14px;color:#475569\">"
+        "获奖证书也会在本平台发布，届时可凭同一兑换码在 <a href=\"{{certificates_url}}\" style=\"color:#2563eb\">证书页</a> 下载。</p>",
+    ),
+    "certificate_issued": html_document(
+        "获奖证书通知",
+        "<p>{{winner_name}}，恭喜你在 <strong>{{event_name}}</strong> 中获得 <strong>{{award_name}}</strong>，你的获奖证书已就绪。</p>"
+        "<p>下载码：<strong style=\"font-size:22px;color:#2563eb\">{{code}}</strong><br>"
+        "本次无需兑换奖品，此码仅用于下载证书。</p>"
+        "<p><a href=\"{{certificates_url}}\" style=\"display:inline-block;padding:12px 20px;background:#2563eb;color:#fff;text-decoration:none;border-radius:8px\">下载证书</a></p>"
+        "<p>如证书暂未显示，请稍后再来查看。</p>",
     ),
     "redemption_submitted": html_document(
         "兑换已提交",
@@ -139,6 +152,7 @@ ALL_TEMPLATE_VARIABLES = {
     "code",
     "quota",
     "redemption_url",
+    "certificates_url",
     "deadline",
     "order_no",
     "items_summary",
@@ -164,9 +178,18 @@ EVENT_VARIABLES = {
         "code",
         "quota",
         "redemption_url",
+        "certificates_url",
         "deadline",
         "pickup_location",
         "pickup_instructions",
+    },
+    "certificate_issued": {
+        "winner_name",
+        "winner_email",
+        "event_name",
+        "award_name",
+        "code",
+        "certificates_url",
     },
     "redemption_submitted": ALL_TEMPLATE_VARIABLES,
     "redemption_ready": ALL_TEMPLATE_VARIABLES,
@@ -296,9 +319,25 @@ def code_issued_context(winner: Winner, code: str, event) -> dict[str, str | int
         "code": code,
         "quota": winner.quota,
         "redemption_url": f"{settings.public_base_url.rstrip('/')}/redeem?{urlencode({'code': code})}",
+        "certificates_url": f"{settings.public_base_url.rstrip('/')}/certificates?{urlencode({'code': code})}",
         "deadline": event.redemption_deadline.isoformat(sep=" "),
         "pickup_location": event.pickup_location,
         "pickup_instructions": event.pickup_instructions,
+    }
+
+
+def certificate_issued_context(winner: Winner, code: str, event) -> dict[str, str]:
+    """Variables for the certificate-only variant of the code email: quota-0
+    winners get the certificates page link instead of redemption wording."""
+    settings = get_settings()
+    award_name = getattr(winner, "award_name", None) or "奖项"
+    return {
+        "winner_name": winner.name,
+        "winner_email": winner.email,
+        "event_name": event.name,
+        "award_name": award_name,
+        "code": code,
+        "certificates_url": f"{settings.public_base_url.rstrip('/')}/certificates?{urlencode({'code': code})}",
     }
 
 
