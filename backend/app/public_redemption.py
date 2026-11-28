@@ -263,6 +263,10 @@ def submit_redemption(
 
     try:
         code, event, winner = usable_code(db, code_value, lock=True)
+        if code.quota <= 0:
+            # Certificate-only winners: the code authenticates downloads but
+            # carries no redemption budget, so no basket or wish is possible.
+            fail(409, "quota_exhausted", "该兑换码没有兑换额度，仅可用于下载证书")
         existing_redemption = db.scalar(
             select(Redemption)
             .where(Redemption.code_id == code.id)

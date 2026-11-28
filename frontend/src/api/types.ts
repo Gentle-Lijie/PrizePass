@@ -152,12 +152,37 @@ export interface WinnerCreate {
 
 export type NotificationChannel = 'email' | 'webhook' | 'email_poster'
 
+export interface WinnerImportPreviewRow {
+  external_id: string | null
+  name: string
+  email: string
+  quota: number
+  award_name?: string | null
+  /** 仅 ZIP 包导入：该行关联的证书 PDF 文件名 */
+  certificate_filenames?: string[]
+  certificate_match?: 'explicit' | 'auto' | null
+  [key: string]: unknown
+}
+
 export interface WinnerImportPreview {
   valid: boolean
-  rows: Array<Record<string, string | number | null>>
+  rows: WinnerImportPreviewRow[]
   errors: ImportError[]
   count: number
   quota_total: number
+  /** 仅 ZIP 包导入时存在：包内证书 PDF 概况 */
+  package?: { pdf_count: number; unmatched_pdfs: string[] }
+}
+
+export interface WinnerImportConfirmResult {
+  imported: number
+  certificates_uploaded: number
+  certificates_skipped: string[]
+}
+
+export interface WinnerBatchResult {
+  updated: number
+  skipped: Array<{ id: number; name: string | null; reason: string }>
 }
 
 export interface RedemptionContext {

@@ -70,7 +70,7 @@ def test_import_generates_codes_and_same_text_channel_jobs() -> None:
     assert preview.json()["quota_total"] == 900
     confirmed = post_file(event_id, "confirm", "winners.csv", content)
     assert confirmed.status_code == 201, confirmed.text
-    assert confirmed.json() == {"imported": 3}
+    assert confirmed.json() == {"imported": 3, "certificates_uploaded": 0, "certificates_skipped": []}
 
     with Session(test_engine) as session:
         winners = session.scalars(select(Winner).order_by(Winner.id)).all()

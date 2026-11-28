@@ -8,11 +8,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .admin_events import get_event_or_404, maybe_open_event
-from .admin_certificates import certificate_counts
+from .admin_certificates import certificate_counts, store_certificate_content
 from .auth import require_admin_password
 from .config import get_settings
 from .database import get_db
 from .http import fail
+from .import_package import ImportPackage, MAX_ZIP_SIZE, attach_certificates, parse_import_package
 from .models import (
     CodeStatus,
     Event,
@@ -35,7 +36,7 @@ from .spreadsheets import (
     MAX_FILE_SIZE,
     export_csv,
     export_xlsx_with_images,
-    parse_positive_integer,
+    parse_nonnegative_integer,
     read_table,
     signature_png,
     template_bytes,
@@ -49,16 +50,13 @@ router = APIRouter(
     tags=["admin-winners"],
 )
 DbSession = Annotated[Session, Depends(get_db)]
-WINNER_HEADERS = ["name", "email", "quota"]
-WINNER_HEADERS_EXTERNAL = ["external_id", "name", "email", "quota"]
-WINNER_HEADERS_AWARD = ["name", "email", "quota", "award_name"]
-WINNER_HEADERS_EXTERNAL_AWARD = ["external_id", "name", "email", "quota", "award_name"]
-WINNER_IMPORT_HEADERS = (
-    WINNER_HEADERS,
-    WINNER_HEADERS_EXTERNAL,
-    WINNER_HEADERS_AWARD,
-    WINNER_HEADERS_EXTERNAL_AWARD,
-)
+# Header validation is set-based: name and email must be present, the
+# optional ones (including quota) may appear in any order, and trailing empty
+# columns that Excel exports are tolerated. A missing or blank quota means 0
+# — certificate-only winners carry no redemption budget.
+REQUIRED_COLUMNS = ("name", "email")
+OPTIONAL_COLUMNS = ("external_id", "quota", "award_name", "certificate")
+WINNER_TEMPLATE_HEADERS = ["external_id", "name", "email", "quota", "award_name", "certificate"]
 WINNER_EXPORT_HEADERS = [
     "external_id",
     "name",
@@ -81,7 +79,8 @@ class ResendNotificationRequest(StrictModel):
 
 
 class QuotaUpdateRequest(StrictModel):
-    quota: Annotated[int, Field(gt=0, le=4_294_967_295)]
+    # 0 is valid: certificate-only winners carry no redemption budget.
+    quota: Annotated[int, Field(ge=0, le=4_294_967_295)]
 
 
 class AwardUpdateRequest(StrictModel):
@@ -97,7 +96,7 @@ class WinnerCreate(StrictModel):
     external_id: Annotated[str | None, Field(default=None, max_length=200)] = None
     name: Annotated[str, Field(min_length=1, max_length=100)]
     email: Annotated[str, Field(min_length=3, max_length=320)]
-    quota: Annotated[int, Field(gt=0, le=4_294_967_295)]
+    quota: Annotated[int, Field(ge=0, le=4_294_967_295)] = 0
     award_name: Annotated[str | None, Field(default=None, max_length=200)] = None
 
     @field_validator("award_name")
@@ -114,36 +113,67 @@ def normalize_email(value: Any) -> str:
         raise ValueError("邮箱格式不合法") from exc
 
 
-def validate_winner_table(db: Session, event_id: int, filename: str, content: bytes) -> dict:
+def clean_trailing_columns(headers: list[str]) -> list[str]:
+    """Return a copy without the trailing unnamed columns Excel exports."""
+    cleaned = list(headers)
+    while cleaned and cleaned[-1] == "":
+        cleaned.pop()
+    return cleaned
+
+
+def validate_winner_table(
+    db: Session,
+    event_id: int,
+    filename: str,
+    content: bytes,
+    *,
+    from_package: bool = False,
+) -> dict:
     try:
         table = read_table(filename, content)
     except ValueError as exc:
         return {"valid": False, "rows": [], "errors": [{"row": 0, "field": "file", "message": str(exc)}], "count": 0, "quota_total": 0}
-    if table.headers not in WINNER_IMPORT_HEADERS:
-        return {
-            "valid": False,
-            "rows": [],
-            "errors": [{"row": 1, "field": "header", "message": "表头必须为 name,email,quota[,award_name] 或 external_id,name,email,quota[,award_name]"}],
-            "count": 0,
-            "quota_total": 0,
-        }
-    has_external = table.headers in (WINNER_HEADERS_EXTERNAL, WINNER_HEADERS_EXTERNAL_AWARD)
-    rows: list[dict] = []
+    headers = clean_trailing_columns(table.headers)
+    # Row-width checks use the original width: trailing empty header columns
+    # are tolerated, so rows may legitimately carry those empty cells too.
+    width = len(table.headers)
+    header_set = {header for header in headers if header}
+    missing = [column for column in REQUIRED_COLUMNS if column not in header_set]
+    unknown = [header for header in headers if header and header not in REQUIRED_COLUMNS + OPTIONAL_COLUMNS]
+    duplicates = [header for header in header_set if headers.count(header) > 1]
     errors: list[dict] = []
+    if missing:
+        errors.append({"row": 1, "field": "header", "message": f"缺少必需列：{','.join(missing)}"})
+    if unknown:
+        errors.append({"row": 1, "field": "header", "message": f"存在无法识别的列：{','.join(sorted(unknown))}（允许 {','.join(REQUIRED_COLUMNS + OPTIONAL_COLUMNS)}）"})
+    if duplicates:
+        errors.append({"row": 1, "field": "header", "message": f"列名重复：{','.join(sorted(duplicates))}"})
+    if errors:
+        return {"valid": False, "rows": [], "errors": errors, "count": 0, "quota_total": 0}
+
+    rows: list[dict] = []
     emails_seen: dict[str, int] = {}
     external_seen: dict[str, int] = {}
     for row_no, raw in enumerate(table.rows, start=2):
-        if len(raw) > len(table.headers):
+        if len(raw) > width:
             errors.append({"row": row_no, "field": "row", "message": "该行包含多余列"})
-        values = list(raw) + [None] * (len(table.headers) - len(raw))
-        source = dict(zip(table.headers, values[: len(table.headers)], strict=True))
-        external_id = str(source.get("external_id") or "").strip() or None if has_external else None
+        values = list(raw) + [None] * (width - len(raw))
+        source = dict(zip(headers, values[: len(headers)], strict=True))
+        external_id = str(source.get("external_id") or "").strip() or None
         name = str(source.get("name") or "").strip()
         award_name = str(source.get("award_name") or "").strip() or None
         if award_name and len(award_name) > 200:
             errors.append({"row": row_no, "field": "award_name", "message": "奖项名称不能超过 200 字符"})
             award_name = None
-        normalized: dict[str, Any] = {"external_id": external_id, "name": name, "award_name": award_name}
+        certificate = str(source.get("certificate") or "").strip() or None
+        if certificate and not from_package:
+            errors.append({"row": row_no, "field": "certificate", "message": "certificate 列仅在 ZIP 压缩包导入时可用（用于关联包内证书 PDF）"})
+        normalized: dict[str, Any] = {
+            "external_id": external_id,
+            "name": name,
+            "award_name": award_name,
+            "certificate": certificate,
+        }
         if not name:
             errors.append({"row": row_no, "field": "name", "message": "姓名不能为空"})
         elif len(name) > 100:
@@ -165,7 +195,12 @@ def validate_winner_table(db: Session, event_id: int, filename: str, content: by
             else:
                 external_seen[external_id] = row_no
         try:
-            normalized["quota"] = parse_positive_integer(source.get("quota"), "quota")
+            # Blank quota means "no redemption budget" (certificate-only winner) -> 0.
+            quota_source = source.get("quota")
+            if quota_source is None or str(quota_source).strip() == "":
+                normalized["quota"] = 0
+            else:
+                normalized["quota"] = parse_nonnegative_integer(quota_source, "quota")
         except ValueError as exc:
             errors.append({"row": row_no, "field": "quota", "message": str(exc)})
         if "email" in normalized:
@@ -211,14 +246,47 @@ def generate_codes(db: Session, count: int) -> list[str]:
 @router.get("/events/{event_id}/winners/import/template")
 def winner_template(event_id: int, db: DbSession, format: str = Query(pattern="^(csv|xlsx)$")) -> Response:
     get_event_or_404(db, event_id)
-    content, media_type = template_bytes(WINNER_HEADERS_EXTERNAL_AWARD, format)
+    content, media_type = template_bytes(WINNER_TEMPLATE_HEADERS, format)
     return Response(content, media_type=media_type, headers={"Content-Disposition": f'attachment; filename="winners-template.{format}"'})
+
+
+def parse_import_source(
+    db: Session, event_id: int, filename: str, content: bytes
+) -> tuple[dict, ImportPackage | None]:
+    """Shared parsing for validate/confirm: a bare CSV/XLSX goes through the
+    plain table validator, a .zip additionally resolves certificate PDFs
+    against the rows. The returned package (zip case only) lets confirm read
+    the matched PDFs back out."""
+    if not filename.lower().endswith(".zip"):
+        return validate_winner_table(db, event_id, filename, content), None
+    try:
+        package = parse_import_package(filename, content)
+    except ValueError as exc:
+        return (
+            {
+                "valid": False,
+                "rows": [],
+                "errors": [{"row": 0, "field": "file", "message": str(exc)}],
+                "count": 0,
+                "quota_total": 0,
+            },
+            None,
+        )
+    result = validate_winner_table(
+        db, event_id, package.table_filename, package.table_content, from_package=True
+    )
+    cert_errors, unmatched = attach_certificates(result["rows"], package.pdf_names)
+    result["errors"] = result["errors"] + cert_errors
+    result["valid"] = result["valid"] and not cert_errors
+    result["package"] = {"pdf_count": len(package.pdf_infos), "unmatched_pdfs": unmatched}
+    return result, package
 
 
 @router.post("/events/{event_id}/winners/import/validate")
 async def validate_winners(event_id: int, db: DbSession, file: Annotated[UploadFile, File()]) -> dict:
     get_event_or_404(db, event_id)
-    return validate_winner_table(db, event_id, file.filename or "", await file.read(MAX_FILE_SIZE + 1))
+    result, _ = parse_import_source(db, event_id, file.filename or "", await file.read(MAX_ZIP_SIZE + 1))
+    return result
 
 
 def issue_winner(
@@ -277,12 +345,16 @@ def issue_winner(
 @router.post("/events/{event_id}/winners/import/confirm", status_code=201)
 async def confirm_winners(event_id: int, db: DbSession, file: Annotated[UploadFile, File()]) -> dict:
     event = get_event_or_404(db, event_id)
-    content = await file.read(MAX_FILE_SIZE + 1)
-    result = validate_winner_table(db, event_id, file.filename or "", content)
+    content = await file.read(MAX_ZIP_SIZE + 1)
+    result, package = parse_import_source(db, event_id, file.filename or "", content)
     if not result["valid"]:
-        fail(422, "invalid_import", "表格存在错误，未导入任何获奖人", {"errors": result["errors"]})
+        details = {"errors": result["errors"]}
+        if "package" in result:
+            details["package"] = result["package"]
+        fail(422, "invalid_import", "表格存在错误，未导入任何获奖人", details)
+    certificates_uploaded = 0
     for row in result["rows"]:
-        issue_winner(
+        winner = issue_winner(
             db,
             event,
             name=row["name"],
@@ -291,9 +363,19 @@ async def confirm_winners(event_id: int, db: DbSession, file: Annotated[UploadFi
             external_id=row["external_id"],
             award_name=row.get("award_name"),
         )
+        if package is not None:
+            for certificate_filename in row.get("certificate_filenames", []):
+                pdf_content = package.read_pdf(certificate_filename)
+                db.add(store_certificate_content(pdf_content, winner.id, certificate_filename))
+                certificates_uploaded += 1
     maybe_open_event(event)
     db.commit()
-    return {"imported": len(result["rows"])}
+    skipped = result.get("package", {}).get("unmatched_pdfs", [])
+    return {
+        "imported": len(result["rows"]),
+        "certificates_uploaded": certificates_uploaded,
+        "certificates_skipped": skipped,
+    }
 
 
 @router.post("/events/{event_id}/winners", status_code=201)
@@ -457,6 +539,99 @@ def revoke_winner_code(winner_id: int, db: DbSession) -> dict:
     code.status = CodeStatus.DISABLED
     db.commit()
     return {"code_status": code.status.value}
+
+
+class WinnerBatchSelection(StrictModel):
+    ids: Annotated[list[int], Field(min_length=1, max_length=10_000)]
+
+    @field_validator("ids")
+    @classmethod
+    def unique_ids(cls, value: list[int]) -> list[int]:
+        if len(set(value)) != len(value):
+            raise ValueError("ids 不能重复")
+        return value
+
+
+class WinnerBatchQuota(WinnerBatchSelection):
+    quota: Annotated[int, Field(ge=0, le=4_294_967_295)]
+
+
+class WinnerBatchAward(WinnerBatchSelection):
+    award_name: Annotated[str | None, Field(default=None, max_length=200)] = None
+
+    @field_validator("award_name")
+    @classmethod
+    def normalize_award_name(cls, value: str | None) -> str | None:
+        return value.strip() or None if value is not None else None
+
+
+def selected_event_winners(
+    db: Session, event_id: int, ids: list[int]
+) -> tuple[list[tuple[Winner, RedemptionCode]], list[dict]]:
+    """Resolve batch ids to (winner, code) pairs of this event plus skip
+    reports for ids that do not exist here."""
+    rows = db.execute(
+        select(Winner, RedemptionCode)
+        .join(RedemptionCode, RedemptionCode.winner_id == Winner.id)
+        .where(Winner.event_id == event_id, Winner.id.in_(ids))
+        .order_by(Winner.id)
+    ).all()
+    found = {winner.id for winner, _ in rows}
+    skipped = [
+        {"id": winner_id, "name": None, "reason": "获奖人不存在或不属于当前比赛"}
+        for winner_id in ids
+        if winner_id not in found
+    ]
+    return list(rows), skipped
+
+
+def batch_outcome(updated: int, skipped: list[dict]) -> dict:
+    return {"updated": updated, "skipped": skipped}
+
+
+@router.post("/events/{event_id}/winners/batch-revoke")
+def batch_revoke_codes(event_id: int, payload: WinnerBatchSelection, db: DbSession) -> dict:
+    get_event_or_404(db, event_id)
+    rows, skipped = selected_event_winners(db, event_id, payload.ids)
+    updated = 0
+    for winner, code in rows:
+        if code.status is not CodeStatus.ISSUED:
+            skipped.append(
+                {"id": winner.id, "name": winner.name, "reason": "只有可使用的兑换码可以撤销"}
+            )
+            continue
+        code.status = CodeStatus.DISABLED
+        updated += 1
+    db.commit()
+    return batch_outcome(updated, skipped)
+
+
+@router.post("/events/{event_id}/winners/batch-quota")
+def batch_update_quota(event_id: int, payload: WinnerBatchQuota, db: DbSession) -> dict:
+    get_event_or_404(db, event_id)
+    rows, skipped = selected_event_winners(db, event_id, payload.ids)
+    updated = 0
+    for winner, code in rows:
+        if code.status is not CodeStatus.ISSUED:
+            skipped.append(
+                {"id": winner.id, "name": winner.name, "reason": "只有可使用的兑换码可以调整额度"}
+            )
+            continue
+        winner.quota = payload.quota
+        code.quota = payload.quota
+        updated += 1
+    db.commit()
+    return batch_outcome(updated, skipped)
+
+
+@router.post("/events/{event_id}/winners/batch-award")
+def batch_update_award(event_id: int, payload: WinnerBatchAward, db: DbSession) -> dict:
+    get_event_or_404(db, event_id)
+    rows, skipped = selected_event_winners(db, event_id, payload.ids)
+    for winner, _ in rows:
+        winner.award_name = payload.award_name
+    db.commit()
+    return batch_outcome(len(rows), skipped)
 
 
 @router.get("/events/{event_id}/winners")

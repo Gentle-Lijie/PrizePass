@@ -6,8 +6,10 @@ import { api, downloadAdmin } from '@/api/client'
 import type {
   CertificateBatchResult,
   NotificationChannel,
+  WinnerBatchResult,
   WinnerCertificateRecord,
   WinnerCreate,
+  WinnerImportConfirmResult,
   WinnerImportPreview,
   WinnerRecord,
 } from '@/api/types'
@@ -56,11 +58,21 @@ async function confirmWinnerImport() {
   data.append('file', winnerImportFile.value)
   busy.value = true
   try {
-    const result = await api<{ imported: number }>(`/api/admin/events/${eventId}/winners/import/confirm`, {
-      method: 'POST',
-      body: data,
-    })
-    push.success(`已导入 ${result.imported} 名获奖人并生成兑换码`)
+    const result = await api<WinnerImportConfirmResult>(
+      `/api/admin/events/${eventId}/winners/import/confirm`,
+      {
+        method: 'POST',
+        body: data,
+      },
+    )
+    let message = `已导入 ${result.imported} 名获奖人并生成兑换码`
+    if (result.certificates_uploaded > 0) {
+      message += `，同时上传 ${result.certificates_uploaded} 份证书`
+      if (result.certificates_skipped.length > 0) {
+        message += `（${result.certificates_skipped.length} 个 PDF 未匹配被跳过）`
+      }
+    }
+    push.success(message)
     winnerImportFile.value = null
     winnerImportPreview.value = null
     await load()
@@ -148,11 +160,11 @@ async function resendNotification() {
 }
 
 async function adjustQuota(winner: WinnerRecord) {
-  const value = window.prompt(`请输入 ${winner.name} 的新额度`, String(winner.quota))
+  const value = window.prompt(`请输入 ${winner.name} 的新额度（0 表示仅下载证书）`, String(winner.quota))
   if (value === null) return
   const quota = Number(value)
-  if (!Number.isInteger(quota) || quota <= 0) {
-    push.error('额度必须是大于 0 的整数')
+  if (!Number.isInteger(quota) || quota < 0) {
+    push.error('额度必须是大于等于 0 的整数')
     return
   }
   busy.value = true
@@ -386,6 +398,73 @@ async function submitBatchUpload() {
     busy.value = false
   }
 }
+
+/* ---------------- 获奖人多选批量操作 ---------------- */
+const selectedWinnerIds = ref<Set<number>>(new Set())
+const allWinnersSelected = computed(
+  () => winners.value.length > 0 && winners.value.every((winner) => selectedWinnerIds.value.has(winner.id)),
+)
+const selectedCount = computed(() => selectedWinnerIds.value.size)
+
+function toggleWinner(winner: WinnerRecord) {
+  const next = new Set(selectedWinnerIds.value)
+  if (next.has(winner.id)) next.delete(winner.id)
+  else next.add(winner.id)
+  selectedWinnerIds.value = next
+}
+
+function toggleAllWinners() {
+  selectedWinnerIds.value = allWinnersSelected.value
+    ? new Set()
+    : new Set(winners.value.map((winner) => winner.id))
+}
+
+async function runBatch(action: 'batch-revoke' | 'batch-quota' | 'batch-award', body: Record<string, unknown>, describe: (count: number) => string) {
+  const ids = [...selectedWinnerIds.value]
+  if (ids.length === 0) return
+  busy.value = true
+  try {
+    const result = await api<WinnerBatchResult>(`/api/admin/events/${eventId}/winners/${action}`, {
+      method: 'POST',
+      body: JSON.stringify({ ids, ...body }),
+    })
+    let message = describe(result.updated)
+    if (result.skipped.length > 0) message += `，${result.skipped.length} 人被跳过`
+    push.success(message)
+    selectedWinnerIds.value = new Set()
+    await load()
+  } catch (caught) {
+    showError(caught, '批量操作失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+async function batchRevoke() {
+  if (selectedCount.value === 0) return
+  if (!window.confirm(`确认撤销 ${selectedCount.value} 名获奖人的兑换码？撤销后这些码将无法兑换。`)) return
+  await runBatch('batch-revoke', {}, (count) => `已撤销 ${count} 个兑换码`)
+}
+
+async function batchQuota() {
+  if (selectedCount.value === 0) return
+  const value = window.prompt(`请输入 ${selectedCount.value} 名获奖人的新额度（0 表示仅下载证书）`, '0')
+  if (value === null) return
+  const quota = Number(value)
+  if (!Number.isInteger(quota) || quota < 0) {
+    push.error('额度必须是大于等于 0 的整数')
+    return
+  }
+  await runBatch('batch-quota', { quota }, (count) => `已将 ${count} 人的额度调整为 ${quota}`)
+}
+
+async function batchAward() {
+  if (selectedCount.value === 0) return
+  const value = window.prompt(`请输入 ${selectedCount.value} 名获奖人的奖项名称（留空清除）`, '')
+  if (value === null) return
+  const awardName = value.trim() || null
+  await runBatch('batch-award', { award_name: awardName }, (count) => `已更新 ${count} 人的奖项名称`)
+}
 </script>
 
 <template>
@@ -436,10 +515,10 @@ async function submitBatchUpload() {
         导出 XLSX
       </button>
       <label class="btn-primary cursor-pointer"
-        >导入获奖人<input
+        >导入获奖人 / 证书包<input
           class="hidden"
           type="file"
-          accept=".csv,.xlsx"
+          accept=".csv,.xlsx,.zip"
           @change="validateWinnerImport(($event.target as HTMLInputElement).files?.[0])"
       /></label>
       <button class="btn-secondary" @click="openWinnerForm()">添加获奖人</button>
@@ -449,7 +528,18 @@ async function submitBatchUpload() {
       <h3 class="font-semibold">
         导入预览 · {{ winnerImportPreview.count }} 人 · quota 合计
         {{ winnerImportPreview.quota_total }}
+        <template v-if="winnerImportPreview.package">
+          · 压缩包含 {{ winnerImportPreview.package.pdf_count }} 个证书 PDF</template
+        >
       </h3>
+      <p
+        v-if="winnerImportPreview.package?.unmatched_pdfs.length"
+        class="mt-2 text-sm text-amber-600 dark:text-amber-400"
+      >
+        {{ winnerImportPreview.package.unmatched_pdfs.length }} 个 PDF 未匹配到获奖人，将被跳过：{{
+          winnerImportPreview.package.unmatched_pdfs.join('、')
+        }}
+      </p>
       <ul v-if="winnerImportPreview.errors.length" class="mt-3 space-y-1 text-sm text-red-700 dark:text-red-300">
         <li v-for="issue in winnerImportPreview.errors" :key="`${issue.row}-${issue.field}-${issue.message}`">
           第 {{ issue.row }} 行 · {{ issue.field }}：{{ issue.message }}
@@ -463,6 +553,7 @@ async function submitBatchUpload() {
               <th class="p-2">姓名</th>
               <th class="p-2">邮箱</th>
               <th class="p-2">quota</th>
+              <th class="p-2">证书</th>
             </tr>
           </thead>
           <tbody>
@@ -475,6 +566,14 @@ async function submitBatchUpload() {
               <td class="p-2">{{ row.name }}</td>
               <td class="p-2">{{ row.email }}</td>
               <td class="p-2">{{ row.quota }}</td>
+              <td class="p-2">
+                <span
+                  v-if="row.certificate_filenames?.length"
+                  class="text-emerald-600 dark:text-emerald-400"
+                  >{{ row.certificate_filenames.join('、') }}</span
+                >
+                <span v-else class="text-slate-400">—</span>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -483,10 +582,40 @@ async function submitBatchUpload() {
         确认全部导入并发码
       </button>
     </div>
+    <div
+      v-if="selectedCount > 0"
+      class="card sticky top-16 z-10 mt-4 flex flex-wrap items-center gap-3 border-blue-200 dark:border-blue-900/60"
+    >
+      <strong class="text-sm">已选 {{ selectedCount }} 人</strong>
+      <button class="btn-secondary px-3 py-1.5 text-sm" :disabled="busy" @click="batchAward">
+        批量设置奖项
+      </button>
+      <button class="btn-secondary px-3 py-1.5 text-sm" :disabled="busy" @click="batchQuota">
+        批量调整额度
+      </button>
+      <button
+        class="rounded-lg border border-red-200 px-3 py-1.5 text-sm font-medium text-red-600 transition hover:bg-red-50 disabled:text-slate-300 dark:border-red-900/60 dark:text-red-300 dark:hover:bg-red-950/40"
+        :disabled="busy"
+        @click="batchRevoke"
+      >
+        批量撤销兑换码
+      </button>
+      <button class="text-sm text-slate-500 hover:underline dark:text-slate-400" @click="selectedWinnerIds = new Set()">
+        取消选择
+      </button>
+    </div>
     <div class="mt-5 overflow-auto rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900">
-      <table class="w-full min-w-[1280px] text-left text-sm">
+      <table class="w-full min-w-[1340px] text-left text-sm">
         <thead class="bg-slate-50 text-slate-600 dark:bg-slate-800/60 dark:text-slate-300">
           <tr>
+            <th class="w-10 p-4">
+              <input
+                type="checkbox"
+                :checked="allWinnersSelected"
+                aria-label="全选获奖人"
+                @change="toggleAllWinners"
+              />
+            </th>
             <th class="p-4">姓名</th>
             <th class="p-4">邮箱</th>
             <th class="p-4">奖项</th>
@@ -501,6 +630,14 @@ async function submitBatchUpload() {
         </thead>
         <tbody>
           <tr v-for="winner in winners" :key="winner.id" class="border-t">
+            <td class="p-4">
+              <input
+                type="checkbox"
+                :checked="selectedWinnerIds.has(winner.id)"
+                :aria-label="`选择 ${winner.name}`"
+                @change="toggleWinner(winner)"
+              />
+            </td>
             <td class="p-4 font-medium">{{ winner.name }}</td>
             <td class="p-4">{{ winner.email }}</td>
             <td class="p-4">
@@ -569,7 +706,7 @@ async function submitBatchUpload() {
             </td>
           </tr>
           <tr v-if="winners.length === 0">
-            <td colspan="10" class="p-10 text-center text-slate-500 dark:text-slate-400">
+            <td colspan="11" class="p-10 text-center text-slate-500 dark:text-slate-400">
               暂无获奖人，请先下载模板并导入
             </td>
           </tr>
@@ -605,8 +742,11 @@ async function submitBatchUpload() {
             ></label
           >
           <label class="text-sm font-medium"
-            >额度<input v-model.number="winnerForm.quota" class="field mt-1" type="number" min="1" step="1" required
-          /></label>
+            >额度<input v-model.number="winnerForm.quota" class="field mt-1" type="number" min="0" step="1" required
+            /><span class="mt-1 block text-xs font-normal text-slate-500 dark:text-slate-400"
+              >0 表示该获奖人仅下载证书，不参与兑换</span
+            ></label
+          >
           <label class="text-sm font-medium"
             >external_id（选填）<input v-model="winnerForm.external_id" class="field mt-1" maxlength="200" /><span
               class="mt-1 block text-xs font-normal text-slate-500 dark:text-slate-400"

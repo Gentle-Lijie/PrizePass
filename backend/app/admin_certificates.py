@@ -156,6 +156,23 @@ def remove_certificate_file(certificate: WinnerCertificate) -> None:
         path.unlink()
 
 
+def store_certificate_content(content: bytes, winner_id: int, raw_name: str) -> WinnerCertificate:
+    """Validate and persist one certificate PDF for a winner. Returns the
+    un-flushed ORM object; the caller decides add/commit semantics."""
+    validate_certificate_pdf(content)
+    certificate_dir = get_settings().upload_dir / CERTIFICATE_DIR
+    certificate_dir.mkdir(parents=True, exist_ok=True)
+    stored_name = f"{uuid4().hex}.pdf"
+    (certificate_dir / stored_name).write_bytes(content)
+    return WinnerCertificate(
+        winner_id=winner_id,
+        title=default_title(raw_name),
+        filename=clean_certificate_filename(raw_name),
+        storage_path=f"{CERTIFICATE_DIR}/{stored_name}",
+        byte_size=len(content),
+    )
+
+
 class CertificateTitleUpdate(StrictModel):
     title: Annotated[str, Field(min_length=1, max_length=200)]
 
@@ -184,18 +201,10 @@ async def upload_certificate(
     winner_or_404(db, winner_id)
     content = await file.read(MAX_PDF_SIZE + 1)
     validate_certificate_pdf(content)
-    original_name = clean_certificate_filename(file.filename or "")
-    certificate_dir = get_settings().upload_dir / CERTIFICATE_DIR
-    certificate_dir.mkdir(parents=True, exist_ok=True)
-    stored_name = f"{uuid4().hex}.pdf"
-    (certificate_dir / stored_name).write_bytes(content)
-    certificate = WinnerCertificate(
-        winner_id=winner_id,
-        title=(title or "").strip() or default_title(file.filename or "certificate.pdf"),
-        filename=original_name,
-        storage_path=f"{CERTIFICATE_DIR}/{stored_name}",
-        byte_size=len(content),
-    )
+    certificate = store_certificate_content(content, winner_id, file.filename or "")
+    cleaned_title = (title or "").strip()
+    if cleaned_title:
+        certificate.title = cleaned_title[:200]
     db.add(certificate)
     db.commit()
     db.refresh(certificate)
@@ -269,15 +278,7 @@ async def batch_upload_certificates(
             message = exc.detail.get("message", str(exc.detail)) if isinstance(exc.detail, dict) else str(exc.detail)
             result["skipped"].append({"filename": raw_name, "reason": message})
             continue
-        stored_name = f"{uuid4().hex}.pdf"
-        (certificate_dir / stored_name).write_bytes(content)
-        certificate = WinnerCertificate(
-            winner_id=winner.id,
-            title=default_title(raw_name),
-            filename=clean_certificate_filename(raw_name),
-            storage_path=f"{CERTIFICATE_DIR}/{stored_name}",
-            byte_size=len(content),
-        )
+        certificate = store_certificate_content(content, winner.id, raw_name)
         db.add(certificate)
         db.flush()
         result["uploaded"].append(
