@@ -59,6 +59,9 @@
   .card {
     @apply rounded-xl border border-slate-200 bg-white p-6 text-slate-900 shadow-sm dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100;
   }
+  .notify {
+    @apply rounded-xl border border-slate-200 bg-white p-6 text-slate-900 shadow-sm dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 p-4;
+  }
   .dark table .border-t {
     border-color: rgb(51 65 85);
   }

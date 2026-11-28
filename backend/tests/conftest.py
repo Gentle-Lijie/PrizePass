@@ -31,6 +31,7 @@ from app.models import (  # noqa: E402
     RedemptionCode,
     RedemptionItem,
     Winner,
+    WinnerCertificate,
 )
 from app.notifications import (  # noqa: E402
     DEFAULT_HTML_TEMPLATES,
@@ -56,6 +57,7 @@ def clean_database():
             Prize,  # Must be before Redemption (origin_redemption_id FK)
             Redemption,
             RedemptionCode,
+            WinnerCertificate,
             Winner,
             Event,
         ):

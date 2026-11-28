@@ -151,7 +151,23 @@ onMounted(load)
         </div>
       </header>
 
-      <section class="card mt-6 sm:mt-8">
+      <div
+        v-if="redemption.context.certificate_count > 0"
+        class="notify mt-6 flex flex-wrap items-center justify-between gap-3 border-blue-200 dark:border-blue-900/60"
+      >
+        <p class="text-sm">
+          你有 <strong class="text-blue-600 dark:text-blue-400">{{ redemption.context.certificate_count }}</strong>
+          份获奖证书可以下载
+        </p>
+        <router-link
+          class="btn-secondary px-4 py-2 text-sm"
+          :to="{ path: '/certificates', query: { code: auth.redemptionCode } }"
+        >
+          下载证书
+        </router-link>
+      </div>
+
+      <section class="notify mt-6 sm:mt-8">
         <template v-if="redemption.customPrize">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div class="min-w-0">
@@ -377,7 +393,7 @@ onMounted(load)
             </template>
             <template v-else>
               <strong>{{ itemCount }} 件奖品</strong
-              ><span class="text-sm" :class="remaining < 0 ? 'text-red-300' : 'text-slate-300'"
+              ><span class="text-sm pl-4" :class="remaining < 0 ? 'text-red-300' : 'text-slate-300'"
                 >消耗 {{ used }}，{{ remaining < 0 ? `超出 ${Math.abs(remaining)}` : `剩余 ${remaining}` }}</span
               >
             </template>

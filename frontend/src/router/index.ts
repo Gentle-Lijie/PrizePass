@@ -11,6 +11,7 @@ import RedeemCodeView from '@/views/RedeemCodeView.vue'
 import RedeemPrizesView from '@/views/RedeemPrizesView.vue'
 import RedeemConfirmView from '@/views/RedeemConfirmView.vue'
 import RedeemSuccessView from '@/views/RedeemSuccessView.vue'
+import CertificatesView from '@/views/CertificatesView.vue'
 
 export default createRouter({
   history: createWebHistory(),
@@ -34,5 +35,6 @@ export default createRouter({
     { path: '/redeem/prizes', component: RedeemPrizesView },
     { path: '/redeem/confirm', component: RedeemConfirmView },
     { path: '/redeem/success', component: RedeemSuccessView },
+    { path: '/certificates', component: CertificatesView },
   ],
 })

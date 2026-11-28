@@ -31,11 +31,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   return response.json() as Promise<T>
 }
 
-export async function downloadAdmin(path: string, filename: string): Promise<void> {
-  const auth = useAuthStore()
-  const response = await fetch(path, {
-    headers: { 'X-Admin-Password': auth.adminPassword },
-  })
+async function saveBlobDownload(response: Response, filename: string): Promise<void> {
   if (!response.ok) {
     const body = (await response.json()) as ApiErrorBody
     throw new ApiError(response.status, body.error.code, body.error.message, body.error.details)
@@ -46,4 +42,20 @@ export async function downloadAdmin(path: string, filename: string): Promise<voi
   anchor.download = filename
   anchor.click()
   URL.revokeObjectURL(url)
+}
+
+export async function downloadAdmin(path: string, filename: string): Promise<void> {
+  const auth = useAuthStore()
+  const response = await fetch(path, {
+    headers: { 'X-Admin-Password': auth.adminPassword },
+  })
+  await saveBlobDownload(response, filename)
+}
+
+export async function downloadPublic(path: string, filename: string): Promise<void> {
+  const auth = useAuthStore()
+  const response = await fetch(path, {
+    headers: { 'X-Redemption-Code': auth.redemptionCode },
+  })
+  await saveBlobDownload(response, filename)
 }

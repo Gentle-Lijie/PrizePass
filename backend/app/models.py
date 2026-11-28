@@ -311,6 +311,24 @@ class PurchaseOrderAttachment(Base):
     created_at: Mapped[datetime] = created_at()
 
 
+class WinnerCertificate(Base):
+    """Certificate PDF uploaded by admins for a winner.
+
+    A winner may receive multiple certificates (e.g. one per competition
+    award); each row points at one stored PDF file under UPLOAD_DIR.
+    """
+
+    __tablename__ = "winner_certificates"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    winner_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("winners.id"), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    storage_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    byte_size: Mapped[int] = uint()
+    created_at: Mapped[datetime] = created_at()
+
+
 class EventPrizeAvailability(Base):
     """Maps which prizes from the global pool are available for each event.
 

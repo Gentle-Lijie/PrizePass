@@ -3,11 +3,12 @@ import secrets
 from datetime import datetime, timezone
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends, Header, Response
 from pydantic import Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .admin_certificates import certificate_pdf_response, serialize_certificate, winner_certificates
 from .config import get_settings
 from .database import get_db
 from .http import fail
@@ -22,6 +23,7 @@ from .models import (
     RedemptionItem,
     RedemptionStatus,
     Winner,
+    WinnerCertificate,
 )
 from .notifications import (
     create_notification_jobs,
@@ -130,6 +132,58 @@ def code_header(x_redemption_code: str | None = Header(default=None)) -> str:
     return x_redemption_code or ""
 
 
+def certificate_access(db: Session, raw_code: str | None) -> tuple[RedemptionCode, Winner]:
+    """Certificate lookup is intentionally looser than usable_code: a code that
+    was already redeemed, or an event that closed, still identifies the winner,
+    so downloads keep working after the redemption flow is over. Only revoked
+    (disabled) codes are rejected."""
+    value = (raw_code or "").strip().upper()
+    if not value:
+        fail(401, "invalid_redemption_code", "兑换码无效或当前不可使用")
+    row = db.execute(
+        select(RedemptionCode, Winner)
+        .join(Winner, RedemptionCode.winner_id == Winner.id)
+        .where(RedemptionCode.code == value)
+    ).one_or_none()
+    if row is None:
+        fail(401, "invalid_redemption_code", "兑换码不存在，请检查后重试")
+    code, winner = row
+    if code.status is CodeStatus.DISABLED:
+        fail(409, "redemption_code_disabled", "该兑换码已被撤销")
+    return code, winner
+
+
+@router.get("/certificates")
+def public_certificates(db: DbSession, code_value: Annotated[str, Depends(code_header)]) -> dict:
+    code, winner = certificate_access(db, code_value)
+    # Certificate downloads work regardless of redemption state; this flag just
+    # tells the certificates page whether the code can still be used to redeem
+    # prizes, so it can cross-link back to /redeem.
+    event = db.get(Event, code.event_id)
+    redeem_available = (
+        code.status is CodeStatus.ISSUED
+        and event is not None
+        and event.status is EventStatus.ACTIVE
+        and event.redemption_deadline > now_utc_naive()
+    )
+    return {
+        "winner": {"name": winner.name, "email": winner.email, "award_name": winner.award_name},
+        "redeem_available": redeem_available,
+        "certificates": [serialize_certificate(c) for c in winner_certificates(db, winner.id)],
+    }
+
+
+@router.get("/certificates/{certificate_id}/download")
+def public_certificate_download(
+    certificate_id: int, db: DbSession, code_value: Annotated[str, Depends(code_header)]
+) -> Response:
+    _, winner = certificate_access(db, code_value)
+    certificate = db.get(WinnerCertificate, certificate_id)
+    if certificate is None or certificate.winner_id != winner.id:
+        fail(404, "certificate_not_found", "证书不存在")
+    return certificate_pdf_response(certificate)
+
+
 @router.post("/code/verify")
 def verify_code(db: DbSession, code_value: Annotated[str, Depends(code_header)]) -> dict:
     code, event, _ = usable_code(db, code_value)
@@ -153,6 +207,9 @@ def redemption_context(db: DbSession, code_value: Annotated[str, Depends(code_he
         },
         "winner": {"name": winner.name, "email": winner.email},
         "quota": code.quota,
+        # Lets the redemption page cross-link to /certificates when the winner
+        # already has certificate PDFs to download.
+        "certificate_count": len(winner_certificates(db, winner.id)),
     }
 
 

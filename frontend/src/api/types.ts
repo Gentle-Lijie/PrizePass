@@ -110,9 +110,36 @@ export interface WinnerRecord {
   quota: number
   code: string
   code_status: 'issued' | 'redeemed' | 'disabled'
+  certificate_count: number
   email_notification_status: string
   webhook_notification_status: string
   created_at: string
+}
+
+export interface WinnerCertificateRecord {
+  id: number
+  title: string
+  filename: string
+  byte_size: number
+  created_at: string
+}
+
+export interface CertificateBatchResult {
+  total: number
+  uploaded: Array<{
+    filename: string
+    winner_id: number
+    winner_name: string
+    certificate: WinnerCertificateRecord
+  }>
+  skipped: Array<{ filename: string; reason: string }>
+}
+
+export interface PublicCertificateList {
+  winner: { name: string; email: string; award_name: string | null }
+  /** 兑换码仍可兑换奖品（issued + 比赛进行中 + 未过截止时间）时为 true */
+  redeem_available: boolean
+  certificates: WinnerCertificateRecord[]
 }
 
 export interface WinnerCreate {
@@ -144,6 +171,8 @@ export interface RedemptionContext {
   }
   winner: { name: string; email: string }
   quota: number
+  /** 该获奖人已上传的证书数量，用于在兑换页提示下载 */
+  certificate_count: number
 }
 
 export interface PublicPrize {

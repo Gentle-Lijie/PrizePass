@@ -72,6 +72,12 @@ onMounted(async () => {
       <button class="btn-primary mt-4 w-full" :disabled="busy || code.trim().length !== 12">
         {{ busy ? '验证中…' : '验证兑换码' }}
       </button>
+      <router-link
+        class="mt-4 block text-center text-sm text-blue-600 hover:underline dark:text-blue-400"
+        to="/certificates"
+      >
+        只想下载获奖证书？前往证书下载
+      </router-link>
     </form>
   </main>
 </template>

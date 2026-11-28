@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .admin_events import get_event_or_404, maybe_open_event
+from .admin_certificates import certificate_counts
 from .auth import require_admin_password
 from .config import get_settings
 from .database import get_db
@@ -336,6 +337,7 @@ def winner_rows(db: Session, event_id: int, *, include_claims: bool = False) -> 
     for job in jobs:
         statuses.setdefault((job.winner_id, job.channel.value), job.status)
     result = []
+    counts = certificate_counts(db, winner_ids)
     for winner, code, redemption in rows:
         row = {
             "id": winner.id,
@@ -346,6 +348,7 @@ def winner_rows(db: Session, event_id: int, *, include_claims: bool = False) -> 
             "quota": winner.quota,
             "code": code.code,
             "code_status": code.status.value,
+            "certificate_count": counts.get(winner.id, 0),
             "email_notification_status": statuses.get((winner.id, NotificationChannel.EMAIL.value), NotificationStatus.PENDING).value,
             "webhook_notification_status": statuses.get((winner.id, NotificationChannel.WEBHOOK.value), NotificationStatus.PENDING).value,
             "created_at": utc_iso(winner.created_at),

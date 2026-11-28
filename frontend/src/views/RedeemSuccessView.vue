@@ -40,6 +40,12 @@ onMounted(async () => {
         </p>
       </div>
       <button class="btn-secondary mt-6 w-full" @click="router.push('/')">返回首页</button>
+      <router-link
+        class="mt-3 block text-center text-sm text-blue-600 hover:underline dark:text-blue-400"
+        to="/certificates"
+      >
+        下载获奖证书
+      </router-link>
     </section>
   </main>
 </template>

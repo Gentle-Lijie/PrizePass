@@ -1,9 +1,16 @@
 <script setup lang="ts">
 import { push } from 'notivue'
-import { inject, reactive, ref } from 'vue'
+import { computed, inject, reactive, ref } from 'vue'
 
 import { api, downloadAdmin } from '@/api/client'
-import type { NotificationChannel, WinnerCreate, WinnerImportPreview, WinnerRecord } from '@/api/types'
+import type {
+  CertificateBatchResult,
+  NotificationChannel,
+  WinnerCertificateRecord,
+  WinnerCreate,
+  WinnerImportPreview,
+  WinnerRecord,
+} from '@/api/types'
 import { eventTabContextKey } from '@/components/event/eventContext'
 import { exportFilename } from '@/utils/filename'
 
@@ -194,6 +201,191 @@ async function editAwardName(winner: WinnerRecord) {
     busy.value = false
   }
 }
+
+/* ---------------- 证书管理 ---------------- */
+const certificatesWinner = ref<WinnerRecord | null>(null)
+const certificates = ref<WinnerCertificateRecord[]>([])
+const certificatesLoading = ref(false)
+const certificateUploadTitle = ref('')
+
+async function loadCertificates() {
+  if (!certificatesWinner.value) return
+  certificatesLoading.value = true
+  try {
+    certificates.value = await api<WinnerCertificateRecord[]>(
+      `/api/admin/winners/${certificatesWinner.value.id}/certificates`,
+    )
+  } catch (caught) {
+    showError(caught, '加载证书失败')
+  } finally {
+    certificatesLoading.value = false
+  }
+}
+
+function openCertificates(winner: WinnerRecord) {
+  certificatesWinner.value = winner
+  certificates.value = []
+  certificateUploadTitle.value = ''
+  void loadCertificates()
+}
+
+async function uploadCertificates(files: FileList | null | undefined) {
+  if (!certificatesWinner.value || !files || files.length === 0) return
+  const pdfs = Array.from(files).filter((file) => file.size > 0)
+  if (pdfs.length === 0) return
+  busy.value = true
+  try {
+    let uploaded = 0
+    for (const file of pdfs) {
+      const data = new FormData()
+      data.append('file', file)
+      const title = certificateUploadTitle.value.trim()
+      if (title) data.append('title', title)
+      await api(`/api/admin/winners/${certificatesWinner.value.id}/certificates`, {
+        method: 'POST',
+        body: data,
+      })
+      uploaded += 1
+    }
+    push.success(`已上传 ${uploaded} 份证书`)
+    certificateUploadTitle.value = ''
+    await loadCertificates()
+    await load()
+  } catch (caught) {
+    showError(caught, '证书上传失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+async function deleteCertificate(certificate: WinnerCertificateRecord) {
+  if (!certificatesWinner.value) return
+  if (!window.confirm(`确认删除证书「${certificate.title}」？删除后获奖人将无法再下载。`)) return
+  busy.value = true
+  try {
+    await api(`/api/admin/winners/${certificatesWinner.value.id}/certificates/${certificate.id}`, {
+      method: 'DELETE',
+    })
+    push.success('已删除证书')
+    await loadCertificates()
+    await load()
+  } catch (caught) {
+    showError(caught, '删除证书失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+function downloadCertificate(certificate: WinnerCertificateRecord) {
+  if (!certificatesWinner.value) return
+  void downloadAdmin(
+    `/api/admin/winners/${certificatesWinner.value.id}/certificates/${certificate.id}/download`,
+    certificate.filename,
+  )
+}
+
+function formatSize(bytes: number) {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`
+}
+
+async function renameCertificate(certificate: WinnerCertificateRecord) {
+  if (!certificatesWinner.value) return
+  const value = window.prompt('请输入证书标题（用于展示，可随时修改）', certificate.title)
+  if (value === null || value.trim() === certificate.title) return
+  busy.value = true
+  try {
+    const updated = await api<WinnerCertificateRecord>(
+      `/api/admin/winners/${certificatesWinner.value.id}/certificates/${certificate.id}`,
+      { method: 'PUT', body: JSON.stringify({ title: value.trim() }) },
+    )
+    push.success(`已将证书标题改为「${updated.title}」`)
+    await loadCertificates()
+  } catch (caught) {
+    showError(caught, '修改标题失败')
+  } finally {
+    busy.value = false
+  }
+}
+
+/* ---------------- 批量上传（按文件名正则匹配获奖人） ---------------- */
+// 与后端 extract_match_key / match_winner 保持同一规则：
+// 文件名 stem → 正则首个参与匹配的捕获组（无捕获组取整体）→ 依次唯一匹配
+// external_id → 姓名 → 邮箱 @ 前缀（忽略大小写），命中多个或零个视为未匹配。
+const showBatchUpload = ref(false)
+const batchPattern = ref('(.+)')
+const batchFiles = ref<File[]>([])
+const batchResult = ref<CertificateBatchResult | null>(null)
+
+const batchRegex = computed<RegExp | null>(() => {
+  try {
+    return new RegExp(batchPattern.value.trim())
+  } catch {
+    return null
+  }
+})
+
+const batchPreview = computed(() => {
+  if (batchFiles.value.length === 0) return []
+  const regex = batchRegex.value
+  if (!regex) return []
+  return batchFiles.value.map((file) => {
+    const stem = file.name.replace(/\.[^.]+$/, '')
+    const match = regex.exec(stem)
+    const captured = match ? (match.slice(1).find((group) => group) ?? match[0]) : null
+    const key = captured?.trim() || null
+    let winner: WinnerRecord | null = null
+    if (key) {
+      const unique = (pred: (candidate: WinnerRecord) => boolean) => {
+        const hits = winners.value.filter(pred)
+        return hits.length === 1 ? hits[0]! : null
+      }
+      winner =
+        unique((candidate) => (candidate.external_id ?? '') === key) ??
+        unique((candidate) => candidate.name === key) ??
+        unique(
+          (candidate) =>
+            (candidate.email.split('@')[0] ?? '').toLowerCase() === key!.toLowerCase(),
+        )
+    }
+    return { file, key, winner }
+  })
+})
+
+function openBatchUpload() {
+  batchPattern.value = '(.+)'
+  batchFiles.value = []
+  batchResult.value = null
+  showBatchUpload.value = true
+}
+
+function onBatchFilesChange(files: FileList | null | undefined) {
+  batchFiles.value = files ? Array.from(files) : []
+  batchResult.value = null
+}
+
+async function submitBatchUpload() {
+  if (batchPreview.value.length === 0 || !batchRegex.value) return
+  busy.value = true
+  try {
+    const data = new FormData()
+    data.append('pattern', batchPattern.value.trim())
+    for (const file of batchFiles.value) data.append('files', file)
+    const result = await api<CertificateBatchResult>(
+      `/api/admin/events/${eventId}/certificates/batch`,
+      { method: 'POST', body: data },
+    )
+    batchResult.value = result
+    if (result.uploaded.length > 0) push.success(`已上传 ${result.uploaded.length} 份证书`)
+    if (result.skipped.length > 0) push.error(`${result.skipped.length} 个文件被跳过，详见明细`)
+    if (result.uploaded.length === 0 && result.skipped.length === 0) push.error('没有文件被处理')
+    await load()
+  } catch (caught) {
+    showError(caught, '批量上传失败')
+  } finally {
+    busy.value = false
+  }
+}
 </script>
 
 <template>
@@ -251,6 +443,7 @@ async function editAwardName(winner: WinnerRecord) {
           @change="validateWinnerImport(($event.target as HTMLInputElement).files?.[0])"
       /></label>
       <button class="btn-secondary" @click="openWinnerForm()">添加获奖人</button>
+      <button class="btn-secondary" @click="openBatchUpload()">批量上传证书</button>
     </div>
     <div v-if="winnerImportPreview" class="card mt-4">
       <h3 class="font-semibold">
@@ -291,7 +484,7 @@ async function editAwardName(winner: WinnerRecord) {
       </button>
     </div>
     <div class="mt-5 overflow-auto rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900">
-      <table class="w-full min-w-[1180px] text-left text-sm">
+      <table class="w-full min-w-[1280px] text-left text-sm">
         <thead class="bg-slate-50 text-slate-600 dark:bg-slate-800/60 dark:text-slate-300">
           <tr>
             <th class="p-4">姓名</th>
@@ -300,6 +493,7 @@ async function editAwardName(winner: WinnerRecord) {
             <th class="p-4">额度</th>
             <th class="p-4">兑换码</th>
             <th class="p-4">码状态</th>
+            <th class="p-4">证书</th>
             <th class="p-4">邮件</th>
             <th class="p-4">Webhook</th>
             <th class="p-4 text-right">操作</th>
@@ -326,6 +520,15 @@ async function editAwardName(winner: WinnerRecord) {
             </td>
             <td class="p-4">{{ codeStatusLabel(winner.code_status) }}</td>
             <td class="p-4">
+              <span
+                v-if="winner.certificate_count > 0"
+                class="rounded bg-emerald-50 px-2 py-1 text-sm text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300"
+              >
+                {{ winner.certificate_count }} 份
+              </span>
+              <span v-else class="text-slate-400">—</span>
+            </td>
+            <td class="p-4">
               {{ notificationStatusLabel(winner.email_notification_status) }}
             </td>
             <td class="p-4">
@@ -351,6 +554,12 @@ async function editAwardName(winner: WinnerRecord) {
               >
                 调整额度</button
               ><button
+                class="ml-4 text-emerald-600 dark:text-emerald-400 disabled:text-slate-300"
+                :disabled="busy"
+                @click="openCertificates(winner)"
+              >
+                证书</button
+              ><button
                 class="ml-4 text-red-600 dark:text-red-400 disabled:text-slate-300"
                 :disabled="winner.code_status !== 'issued' || busy"
                 @click="revokeCode(winner)"
@@ -360,7 +569,7 @@ async function editAwardName(winner: WinnerRecord) {
             </td>
           </tr>
           <tr v-if="winners.length === 0">
-            <td colspan="9" class="p-10 text-center text-slate-500 dark:text-slate-400">
+            <td colspan="10" class="p-10 text-center text-slate-500 dark:text-slate-400">
               暂无获奖人，请先下载模板并导入
             </td>
           </tr>
@@ -439,6 +648,184 @@ async function editAwardName(winner: WinnerRecord) {
           创建通知任务
         </button>
       </form>
+    </div>
+
+    <div
+      v-if="showBatchUpload"
+      class="fixed inset-0 z-30 grid place-items-center bg-slate-950/40 p-4"
+      @click.self="showBatchUpload = false"
+    >
+      <div class="card max-h-[85vh] w-full max-w-2xl overflow-auto">
+        <div class="flex items-start justify-between">
+          <div>
+            <h2 class="text-xl font-bold">批量上传证书</h2>
+            <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              按文件名正则匹配本比赛的获奖人，标题默认使用文件名，可稍后单独修改。
+            </p>
+          </div>
+          <button type="button" @click="showBatchUpload = false">关闭</button>
+        </div>
+        <div class="mt-4 grid gap-3 rounded-lg bg-slate-50 p-4 dark:bg-slate-800">
+          <label class="text-sm font-medium"
+            >文件名匹配正则（首个捕获组作为获奖人标识）<input
+              v-model="batchPattern"
+              class="field mt-1 font-mono"
+              maxlength="200"
+              placeholder="如 (.+?)[-_－].*$ —— 取分隔符前的部分"
+          /></label>
+          <p v-if="batchPattern.trim() && !batchRegex" class="text-xs text-red-600 dark:text-red-400">
+            不是合法的正则表达式
+          </p>
+          <p class="text-xs font-normal text-slate-500 dark:text-slate-400">
+            标识依次唯一匹配 external_id → 姓名 → 邮箱 @ 前缀（忽略大小写）；匹配到多个或零个获奖人的文件会被跳过。
+          </p>
+          <label class="btn-primary w-fit cursor-pointer"
+            >选择 PDF 文件<input
+              class="hidden"
+              type="file"
+              accept="application/pdf,.pdf"
+              multiple
+              @change="
+                onBatchFilesChange(($event.target as HTMLInputElement).files);
+                ($event.target as HTMLInputElement).value = ''
+              "
+          /></label>
+        </div>
+        <div v-if="batchPreview.length" class="mt-4 max-h-56 overflow-auto">
+          <table class="w-full text-left text-sm">
+            <thead class="text-slate-600 dark:text-slate-300">
+              <tr>
+                <th class="p-2">文件名</th>
+                <th class="p-2">提取标识</th>
+                <th class="p-2">匹配获奖人</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr
+                v-for="row in batchPreview"
+                :key="row.file.name"
+                class="border-t border-slate-200 dark:border-slate-700"
+              >
+                <td class="p-2">{{ row.file.name }}</td>
+                <td class="p-2 font-mono text-xs">{{ row.key ?? '—' }}</td>
+                <td class="p-2">
+                  <span v-if="row.winner" class="text-emerald-600 dark:text-emerald-400"
+                    >{{ row.winner.name }}（{{ row.winner.email }}）</span
+                  >
+                  <span v-else class="text-red-600 dark:text-red-400">未唯一匹配，将跳过</span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <button
+          class="btn-primary mt-4"
+          :disabled="busy || batchPreview.length === 0 || !batchRegex"
+          @click="submitBatchUpload"
+        >
+          上传 {{ batchPreview.length }} 个文件
+        </button>
+        <p class="mt-2 text-xs text-slate-500 dark:text-slate-400">
+          预览基于当前获奖人列表，提交时以服务器最新数据重新匹配为准。
+        </p>
+        <div v-if="batchResult" class="mt-4">
+          <p class="text-sm font-semibold">
+            上传成功 {{ batchResult.uploaded.length }} / {{ batchResult.total }}
+          </p>
+          <ul
+            v-if="batchResult.skipped.length"
+            class="mt-2 space-y-1 text-sm text-red-700 dark:text-red-300"
+          >
+            <li v-for="item in batchResult.skipped" :key="item.filename">
+              {{ item.filename }}：{{ item.reason }}
+            </li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <div
+      v-if="certificatesWinner"
+      class="fixed inset-0 z-30 grid place-items-center bg-slate-950/40 p-4"
+      @click.self="certificatesWinner = null"
+    >
+      <div class="card max-h-[85vh] w-full max-w-xl overflow-auto">
+        <div class="flex items-start justify-between">
+          <div>
+            <h2 class="text-xl font-bold">获奖证书</h2>
+            <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              {{ certificatesWinner.name }} · {{ certificatesWinner.email }}（可上传多份 PDF）
+            </p>
+          </div>
+          <button type="button" @click="certificatesWinner = null">关闭</button>
+        </div>
+        <div class="mt-4 grid gap-3 rounded-lg bg-slate-50 p-4 dark:bg-slate-800">
+          <label class="text-sm font-medium"
+            >证书标题（选填，留空使用文件名）<input
+              v-model="certificateUploadTitle"
+              class="field mt-1"
+              maxlength="200"
+              placeholder="如 一等奖证书"
+          /></label>
+          <label class="btn-primary w-fit cursor-pointer"
+            >上传证书 PDF<input
+              class="hidden"
+              type="file"
+              accept="application/pdf,.pdf"
+              multiple
+              @change="
+                uploadCertificates(($event.target as HTMLInputElement).files);
+                ($event.target as HTMLInputElement).value = ''
+              "
+          /></label>
+          <p class="text-xs font-normal text-slate-500 dark:text-slate-400">
+            仅接受 PDF 文件，每份最大 10 MB；上传后获奖人可在证书下载页用兑换码获取。
+          </p>
+        </div>
+        <p v-if="certificatesLoading" class="mt-4 text-sm text-slate-500 dark:text-slate-400">
+          正在加载证书…
+        </p>
+        <div v-else-if="certificates.length === 0" class="mt-4 text-sm text-slate-500 dark:text-slate-400">
+          尚未上传证书
+        </div>
+        <ul v-else class="mt-4 space-y-2">
+          <li
+            v-for="certificate in certificates"
+            :key="certificate.id"
+            class="flex items-center justify-between gap-3 rounded-lg border border-slate-200 p-3 dark:border-slate-700"
+          >
+            <div class="min-w-0">
+              <p class="truncate font-medium">{{ certificate.title }}</p>
+              <p class="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                {{ certificate.filename }} · {{ formatSize(certificate.byte_size) }}
+              </p>
+            </div>
+            <div class="flex shrink-0 gap-3 text-sm">
+              <button
+                class="text-blue-600 dark:text-blue-400 disabled:text-slate-300"
+                :disabled="busy"
+                @click="downloadCertificate(certificate)"
+              >
+                下载
+              </button>
+              <button
+                class="text-blue-600 dark:text-blue-400 disabled:text-slate-300"
+                :disabled="busy"
+                @click="renameCertificate(certificate)"
+              >
+                改标题
+              </button>
+              <button
+                class="text-red-600 dark:text-red-400 disabled:text-slate-300"
+                :disabled="busy"
+                @click="deleteCertificate(certificate)"
+              >
+                删除
+              </button>
+            </div>
+          </li>
+        </ul>
+      </div>
     </div>
   </section>
 </template>
