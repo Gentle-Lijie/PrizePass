@@ -162,6 +162,7 @@ def public_certificates(db: DbSession, code_value: Annotated[str, Depends(code_h
     event = db.get(Event, code.event_id)
     redeem_available = (
         code.status is CodeStatus.ISSUED
+        and code.quota > 0
         and event is not None
         and event.status is EventStatus.ACTIVE
         and event.redemption_deadline > now_utc_naive()

@@ -333,6 +333,24 @@ def test_redemption_context_and_redeem_available_flags() -> None:
     listed = client.get("/api/public/certificates", headers={"X-Redemption-Code": code})
     assert listed.json()["redeem_available"] is True
 
+    # Certificate-only (quota 0) codes are never offered the redeem link.
+    quota_zero = client.post(
+        f"/api/admin/events/{event_id}/winners",
+        headers=ADMIN,
+        json={"name": "仅证书", "email": "cert-only@example.com", "quota": 0},
+    ).json()["id"]
+    zero_code = next(
+        row["code"]
+        for row in client.get(f"/api/admin/events/{event_id}/winners", headers=ADMIN).json()
+        if row["id"] == quota_zero
+    )
+    assert (
+        client.get("/api/public/certificates", headers={"X-Redemption-Code": zero_code}).json()[
+            "redeem_available"
+        ]
+        is False
+    )
+
     set_code_status(code, CodeStatus.REDEEMED)
     listed = client.get("/api/public/certificates", headers={"X-Redemption-Code": code})
     assert listed.json()["redeem_available"] is False
