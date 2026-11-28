@@ -363,3 +363,58 @@ def test_winner_batch_operations() -> None:
     assert status_by_name["张三"] == "disabled"
     assert status_by_name["李四"] == "disabled"
     assert status_by_name["王五"] == "redeemed"
+
+
+def test_batch_notify_winners_queues_jobs_per_variant() -> None:
+    """Batch notify mirrors the single resend: quota>0 winners get code_issued,
+    quota-0 ones certificate_issued, non-issued codes are skipped. Jobs only
+    land in the database here — no worker runs in tests, nothing is sent."""
+    event_id = create_event()
+    content = winner_csv(
+        [
+            ["张三", "zhangsan@example.com", "100"],
+            ["李四", "lisi@example.com", ""],
+            ["王五", "wangwu@example.com", "300"],
+        ]
+    )
+    assert post_import(event_id, "confirm", "winners.csv", content).status_code == 201
+    listed = client.get(f"/api/admin/events/{event_id}/winners", headers=ADMIN).json()
+    ids = {row["name"]: row["id"] for row in listed}
+    with Session(test_engine) as session:
+        code = session.scalar(select(RedemptionCode).where(RedemptionCode.winner_id == ids["王五"]))
+        code.status = CodeStatus.REDEEMED
+        session.commit()
+
+    response = client.post(
+        f"/api/admin/events/{event_id}/winners/batch-notify",
+        headers=ADMIN,
+        json={"ids": [ids["张三"], ids["李四"], ids["王五"], 999999], "channels": ["email", "webhook"]},
+    )
+    assert response.status_code == 201, response.text
+    body = response.json()
+    # 张三 (quota 100) -> 2 code_issued jobs; 李四 (quota 0) -> 2 certificate_issued jobs.
+    assert body["queued"] == 4
+    assert {skip["id"] for skip in body["skipped"]} == {ids["王五"], 999999}
+    with Session(test_engine) as session:
+        jobs = session.scalars(
+            select(NotificationJob).where(
+                NotificationJob.winner_id.in_([ids["张三"], ids["李四"]]),
+                NotificationJob.status == "pending",
+            )
+        ).all()
+        by_winner_type = {(job.winner_id, job.event_type) for job in jobs}
+        assert by_winner_type == {
+            (ids["张三"], "code_issued"),
+            (ids["李四"], "certificate_issued"),
+        }
+        # 4 jobs queued by batch-notify plus the 4 pending jobs the import
+        # itself created for these two winners (worker never runs in tests).
+        assert len(jobs) == 8
+
+    # Duplicate channels are rejected before anything is queued.
+    dup = client.post(
+        f"/api/admin/events/{event_id}/winners/batch-notify",
+        headers=ADMIN,
+        json={"ids": [ids["张三"]], "channels": ["email", "email"]},
+    )
+    assert dup.status_code == 422

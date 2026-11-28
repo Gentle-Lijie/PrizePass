@@ -474,16 +474,9 @@ def winner_and_code_or_404(
     return row
 
 
-@router.post("/winners/{winner_id}/notifications/resend", status_code=201)
-def resend_winner_notification(
-    winner_id: int, payload: ResendNotificationRequest, db: DbSession
-) -> dict:
-    winner, code = winner_and_code_or_404(db, winner_id)
-    if code.status is not CodeStatus.ISSUED:
-        fail(409, "code_not_notifiable", "只有未兑换且有效的兑换码可以重新通知")
-    event = get_event_or_404(db, winner.event_id)
-    channels = list(dict.fromkeys(payload.channels))
-    if len(channels) != len(payload.channels):
+def dedupe_channels(raw: list[NotificationChannel]) -> list[NotificationChannel]:
+    channels = list(dict.fromkeys(raw))
+    if len(channels) != len(raw):
         fail(422, "duplicate_notification_channel", "通知渠道不能重复选择")
     settings = get_settings()
     available = {
@@ -499,8 +492,16 @@ def resend_winner_notification(
             "所选通知渠道尚未配置",
             {"channels": unavailable},
         )
-    # Resend the same variant the winner originally received: certificate-only
-    # winners get the certificate email, redeemable ones the code email.
+    return channels
+
+
+def queue_winner_notification(
+    db: Session, winner: Winner, code: RedemptionCode, event: Event, channels: list[NotificationChannel]
+) -> int:
+    """Queue a code/certificate notification for one winner. Resends the same
+    variant the winner originally received: certificate-only winners get the
+    certificate email, redeemable ones the code email. Returns job count."""
+    settings = get_settings()
     if code.quota > 0:
         event_type = "code_issued"
         context = code_issued_context(winner, code.code, event)
@@ -525,8 +526,21 @@ def resend_winner_notification(
         for channel in channels
     ]
     db.add_all(jobs)
+    return len(jobs)
+
+
+@router.post("/winners/{winner_id}/notifications/resend", status_code=201)
+def resend_winner_notification(
+    winner_id: int, payload: ResendNotificationRequest, db: DbSession
+) -> dict:
+    winner, code = winner_and_code_or_404(db, winner_id)
+    if code.status is not CodeStatus.ISSUED:
+        fail(409, "code_not_notifiable", "只有未兑换且有效的兑换码可以重新通知")
+    event = get_event_or_404(db, winner.event_id)
+    channels = dedupe_channels(payload.channels)
+    queued = queue_winner_notification(db, winner, code, event, channels)
     db.commit()
-    return {"queued": len(jobs), "channels": [channel.value for channel in channels]}
+    return {"queued": queued, "channels": [channel.value for channel in channels]}
 
 
 @router.put("/winners/{winner_id}/quota")
@@ -597,8 +611,7 @@ def selected_event_winners(
         select(Winner, RedemptionCode)
         .join(RedemptionCode, RedemptionCode.winner_id == Winner.id)
         .where(Winner.event_id == event_id, Winner.id.in_(ids))
-        .order_by(Winner.id)
-    ).all()
+        .order_by(Winner.id)    ).all()
     found = {winner.id for winner, _ in rows}
     skipped = [
         {"id": winner_id, "name": None, "reason": "获奖人不存在或不属于当前比赛"}
@@ -610,6 +623,30 @@ def selected_event_winners(
 
 def batch_outcome(updated: int, skipped: list[dict]) -> dict:
     return {"updated": updated, "skipped": skipped}
+
+
+class WinnerBatchNotify(WinnerBatchSelection):
+    channels: Annotated[list[NotificationChannel], Field(min_length=1, max_length=3)]
+
+
+@router.post("/events/{event_id}/winners/batch-notify", status_code=201)
+def batch_notify_winners(event_id: int, payload: WinnerBatchNotify, db: DbSession) -> dict:
+    """Queue notifications for many winners at once. Winners whose code is not
+    in the issued state (or that do not belong to this event) are skipped and
+    reported; everything else mirrors the single-winner resend."""
+    event = get_event_or_404(db, event_id)
+    channels = dedupe_channels(payload.channels)
+    rows, skipped = selected_event_winners(db, event_id, payload.ids)
+    queued = 0
+    for winner, code in rows:
+        if code.status is not CodeStatus.ISSUED:
+            skipped.append(
+                {"id": winner.id, "name": winner.name, "reason": "只有未兑换且有效的兑换码可以重新通知"}
+            )
+            continue
+        queued += queue_winner_notification(db, winner, code, event, channels)
+    db.commit()
+    return {"queued": queued, "skipped": skipped}
 
 
 @router.post("/events/{event_id}/winners/batch-revoke")

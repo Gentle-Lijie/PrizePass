@@ -465,6 +465,41 @@ async function batchAward() {
   const awardName = value.trim() || null
   await runBatch('batch-award', { award_name: awardName }, (count) => `已更新 ${count} 人的奖项名称`)
 }
+
+/* ---------------- 批量重新通知 ---------------- */
+const batchNotifyOpen = ref(false)
+const batchNotifyChannels = ref<NotificationChannel[]>(['email'])
+
+function openBatchNotify() {
+  if (selectedCount.value === 0) return
+  batchNotifyChannels.value = ['email']
+  batchNotifyOpen.value = true
+}
+
+async function submitBatchNotify() {
+  if (batchNotifyChannels.value.length === 0) return
+  const ids = [...selectedWinnerIds.value]
+  busy.value = true
+  try {
+    const result = await api<{ queued: number; skipped: WinnerBatchResult['skipped'] }>(
+      `/api/admin/events/${eventId}/winners/batch-notify`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ ids, channels: batchNotifyChannels.value }),
+      },
+    )
+    let message = `已创建 ${result.queued} 条通知任务`
+    if (result.skipped.length > 0) message += `，${result.skipped.length} 人被跳过`
+    push.success(message)
+    batchNotifyOpen.value = false
+    selectedWinnerIds.value = new Set()
+    await load()
+  } catch (caught) {
+    showError(caught, '批量通知失败')
+  } finally {
+    busy.value = false
+  }
+}
 </script>
 
 <template>
@@ -592,6 +627,9 @@ async function batchAward() {
       </button>
       <button class="btn-secondary px-3 py-1.5 text-sm" :disabled="busy" @click="batchQuota">
         批量调整额度
+      </button>
+      <button class="btn-secondary px-3 py-1.5 text-sm" :disabled="busy" @click="openBatchNotify">
+        批量重新通知
       </button>
       <button
         class="rounded-lg border border-red-200 px-3 py-1.5 text-sm font-medium text-red-600 transition hover:bg-red-50 disabled:text-slate-300 dark:border-red-900/60 dark:text-red-300 dark:hover:bg-red-950/40"
@@ -785,6 +823,45 @@ async function batchAward() {
           </div>
         </fieldset>
         <button class="btn-primary mt-6 w-full" :disabled="busy || notificationChannels.length === 0">
+          创建通知任务
+        </button>
+      </form>
+    </div>
+
+    <div
+      v-if="batchNotifyOpen"
+      class="fixed inset-0 z-30 grid place-items-center bg-slate-950/40 p-4"
+      @click.self="batchNotifyOpen = false"
+    >
+      <form class="card w-full max-w-md" @submit.prevent="submitBatchNotify">
+        <div class="flex items-center justify-between">
+          <div>
+            <h2 class="text-xl font-bold">批量重新通知</h2>
+            <p class="mt-1 text-sm text-slate-500 dark:text-slate-400">
+              将为已选 {{ selectedCount }} 名获奖人重新排队通知；已兑换或已撤销的码会跳过。
+            </p>
+          </div>
+          <button type="button" @click="batchNotifyOpen = false">关闭</button>
+        </div>
+        <fieldset class="mt-5">
+          <legend class="text-sm font-medium">选择通知渠道</legend>
+          <div class="mt-3 grid gap-3 rounded-lg bg-slate-50 p-4 text-sm dark:bg-slate-800">
+            <label class="flex items-center gap-2"
+              ><input v-model="batchNotifyChannels" type="checkbox" value="email" /> SMTP 邮件</label
+            ><label class="flex items-center gap-2"
+              ><input v-model="batchNotifyChannels" type="checkbox" value="email_poster" /> Email Poster</label
+            ><label class="flex items-center gap-2"
+              ><input v-model="batchNotifyChannels" type="checkbox" value="webhook" /> Webhook</label
+            >
+          </div>
+        </fieldset>
+        <p class="mt-3 text-xs font-normal text-amber-600 dark:text-amber-400">
+          确认渠道配置：这里的选择会直接创建发送任务，不受场景通知路由开关限制。
+        </p>
+        <button
+          class="btn-primary mt-6 w-full"
+          :disabled="busy || batchNotifyChannels.length === 0"
+        >
           创建通知任务
         </button>
       </form>
