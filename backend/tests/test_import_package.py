@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.main import app
-from app.models import CodeStatus, RedemptionCode, Winner, WinnerCertificate
+from app.models import CodeStatus, EventStatus, RedemptionCode, Winner, WinnerCertificate
 from tests.conftest import test_engine
 from tests.test_phase2 import create_event
 
@@ -200,17 +200,37 @@ def test_zip_package_rejects_broken_content() -> None:
 
 def test_zero_quota_winner_cannot_redeem() -> None:
     event_id = create_event()
+    # The event must be active for the redemption flow to even be reachable.
+    with Session(test_engine) as session:
+        from app.models import Event
+
+        event = session.get(Event, event_id)
+        event.status = EventStatus.ACTIVE
+        session.commit()
     package = build_zip({"winners.csv": winner_csv([["张三", "zhangsan@example.com", ""]])})
     assert post_import(event_id, "confirm", "z.zip", package).status_code == 201
     listed = client.get(f"/api/admin/events/{event_id}/winners", headers=ADMIN).json()
     code_value = listed[0]["code"]
     assert listed[0]["quota"] == 0
+    auth = {"X-Redemption-Code": code_value}
 
-    # The code authenticates the certificates page but cannot redeem.
-    assert client.get("/api/public/certificates", headers={"X-Redemption-Code": code_value}).status_code == 200
+    # The code authenticates the certificates page...
+    assert client.get("/api/public/certificates", headers=auth).status_code == 200
+
+    # ...but is rejected at every redemption-flow entrance with quota_exhausted,
+    # so the winner never sees a redemption page at all.
+    for method, path in (
+        ("post", "/api/public/code/verify"),
+        ("get", "/api/public/redemption/context"),
+        ("get", "/api/public/redemption/prizes"),
+    ):
+        response = getattr(client, method)(path, headers=auth)
+        assert response.status_code == 409, (method, path, response.text)
+        assert response.json()["error"]["code"] == "quota_exhausted"
+
     submission = client.post(
         "/api/public/redemptions",
-        headers={"X-Redemption-Code": code_value},
+        headers=auth,
         json={
             "contact_name": "张三",
             "contact_phone": "13800000000",

@@ -115,6 +115,10 @@ def usable_code(db: Session, raw_code: str | None, *, lock: bool = False) -> tup
         fail(409, "redemption_code_redeemed", "该兑换码已使用")
     if code.status is CodeStatus.DISABLED:
         fail(409, "redemption_code_disabled", "该兑换码已被撤销")
+    # Certificate-only winners carry quota 0: their code authenticates the
+    # certificates page but must never reach the redemption flow at all.
+    if code.quota <= 0:
+        fail(409, "quota_exhausted", "该兑换码没有兑换额度，仅可用于下载证书")
     event = db.get(Event, code.event_id)
     winner = db.get(Winner, code.winner_id)
     if event is None or winner is None:

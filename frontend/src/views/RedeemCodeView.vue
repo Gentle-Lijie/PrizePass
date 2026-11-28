@@ -18,6 +18,7 @@ const codeErrorMessages: Record<string, string> = {
   invalid_redemption_code: '兑换码不存在，请检查后重试',
   redemption_code_redeemed: '该兑换码已使用',
   redemption_code_disabled: '该兑换码已被撤销，请联系管理员',
+  quota_exhausted: '该兑换码没有兑换额度，仅可用于下载证书（见下方证书下载入口）',
   event_not_active: '比赛尚未开放兑换，请稍后再试',
   event_closed: '比赛兑换已关闭',
   redemption_expired: '该比赛已超过兑换截止时间',
