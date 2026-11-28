@@ -34,6 +34,7 @@ const busy = ref(false)
 const preview = ref<{ title: string; html: string } | null>(null)
 const eventLabels: Record<string, string> = {
   code_issued: '兑换码发放',
+  certificate_issued: '获奖证书发放',
   redemption_submitted: '兑换已提交',
   redemption_ready: '奖品待领取',
   redemption_picked_up: '兑换已领取',
