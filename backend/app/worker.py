@@ -19,11 +19,13 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logger = logging.getLogger("prizepass.worker")
 SUBJECTS = {
     "code_issued": "[PrizePass] 兑换码通知",
+    "certificate_issued": "[PrizePass] 获奖证书通知",
     "redemption_submitted": "[PrizePass] 兑换已提交",
     "redemption_ready": "[PrizePass] 奖品待领取",
     "redemption_picked_up": "[PrizePass] 兑换已领取",
     "redemption_cancelled": "[PrizePass] 兑换已取消",
     "wish_submitted": "[PrizePass] 新的自定义奖品申请",
+    "wish_accepted": "[PrizePass] 自定义奖品申请已采纳",
     "wish_rejected": "[PrizePass] 自定义奖品申请被驳回",
 }
 EMAIL_POSTER_PRESETS = {

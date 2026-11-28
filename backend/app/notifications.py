@@ -60,7 +60,7 @@ def default_routing_rules() -> list[tuple[str, NotificationChannel, Notification
 
 DEFAULT_TEMPLATES = {
     "code_issued": "{{winner_name}}，恭喜你在 {{event_name}} 中获得 {{award_name}}。你的兑换码是 {{code}}，可用额度为 {{quota}}。请于 {{deadline}} 前访问 {{redemption_url}} 完成兑换。自提地点：{{pickup_location}}。{{pickup_instructions}} 你的获奖证书也会在同一平台发布，届时可凭同一兑换码在 {{certificates_url}} 下载。",
-    "certificate_issued": "{{winner_name}}，恭喜你在 {{event_name}} 中获得 {{award_name}}。你的获奖证书已就绪，下载码 {{code}}（本次无需兑换奖品，此码仅用于下载证书）。请访问 {{certificates_url}} 查看并下载你的证书 PDF；如暂未显示请稍后再来查看。",
+    "certificate_issued": "{{winner_name}}，恭喜你在 {{event_name}} 中获得 {{award_name}}。你的获奖证书已就绪，下载码 {{code}}。请访问 {{certificates_url}} 查看并下载你的证书 PDF；如暂未显示请稍后再来查看。",
     "redemption_submitted": "{{winner_name}} 已提交兑换单 {{order_no}}：{{items_summary}}。总抵扣 {{total_redeem_value}}，未使用额度 {{unused_quota}}，状态：{{status}}。",
     "redemption_ready": "{{winner_name}}，兑换单 {{order_no}} 已备货，请前往 {{pickup_location}} 领取。{{pickup_instructions}}",
     "redemption_picked_up": "兑换单 {{order_no}} 已领取。获奖人：{{winner_name}}；奖品：{{items_summary}}；状态：{{status}}。",
@@ -100,8 +100,7 @@ DEFAULT_HTML_TEMPLATES = {
     "certificate_issued": html_document(
         "获奖证书通知",
         "<p>{{winner_name}}，恭喜你在 <strong>{{event_name}}</strong> 中获得 <strong>{{award_name}}</strong>，你的获奖证书已就绪。</p>"
-        "<p>下载码：<strong style=\"font-size:22px;color:#2563eb\">{{code}}</strong><br>"
-        "本次无需兑换奖品，此码仅用于下载证书。</p>"
+        "<p>下载码：<strong style=\"font-size:22px;color:#2563eb\">{{code}}</strong></p>"
         "<p><a href=\"{{certificates_url}}\" style=\"display:inline-block;padding:12px 20px;background:#2563eb;color:#fff;text-decoration:none;border-radius:8px\">下载证书</a></p>"
         "<p>如证书暂未显示，请稍后再来查看。</p>",
     ),
