@@ -8,12 +8,14 @@ set -a
 source "$ENV_FILE"
 set +a
 
-for command_name in python3.12 node npm pm2 mysqladmin curl; do
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3.12 || command -v python3 || true)}"
+[[ -n "$PYTHON_BIN" ]] || { echo "缺少 python3.12/python3" >&2; exit 1; }
+for command_name in node npm pm2 mysqladmin curl; do
   command -v "$command_name" >/dev/null || { echo "缺少依赖：$command_name" >&2; exit 1; }
 done
 [[ -n "${DATABASE_URL:-}" && -n "${UPLOAD_DIR:-}" ]] || { echo "DATABASE_URL 和 UPLOAD_DIR 必须配置" >&2; exit 1; }
 
-[[ -x "$ROOT_DIR/.venv/bin/python" ]] || python3.12 -m venv "$ROOT_DIR/.venv"
+[[ -x "$ROOT_DIR/.venv/bin/python" ]] || "$PYTHON_BIN" -m venv "$ROOT_DIR/.venv"
 "$ROOT_DIR/.venv/bin/pip" install --requirement "$ROOT_DIR/backend/requirements.txt"
 mkdir -p "$UPLOAD_DIR/prizes" "$ROOT_DIR/logs"
 test -w "$UPLOAD_DIR/prizes" || { echo "上传目录不可写" >&2; exit 1; }

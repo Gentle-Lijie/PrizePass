@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     public_base_url: str = "http://localhost:5177"
     app_port: int = 8007
     upload_dir: Path = Path("/var/lib/prizepass/uploads")
+    frontend_dist_dir: Path = Path(__file__).resolve().parents[2] / "frontend" / "dist"
 
     smtp_host: str = ""
     smtp_port: int = 587
