@@ -8,6 +8,9 @@ set -a
 source "$ENV_FILE"
 set +a
 
+# BT 面板的 MySQL 装在 /www/server/mysql/bin（jp 等服务器上 mysqladmin 不在默认 PATH）
+export PATH="/www/server/mysql/bin:$PATH"
+
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3.12 || command -v python3 || true)}"
 [[ -n "$PYTHON_BIN" ]] || { echo "缺少 python3.12/python3" >&2; exit 1; }
 for command_name in node npm pm2 mysqladmin curl; do
