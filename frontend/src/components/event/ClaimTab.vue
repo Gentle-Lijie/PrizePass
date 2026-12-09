@@ -26,6 +26,11 @@ const cameraError = ref('')
 // Enumerated cameras (label + deviceId); -1 means "not picked yet".
 const cameras = ref<Array<{ id: string; label: string }>>([])
 const cameraIndex = ref(-1)
+// Below md the inline signature box is too small; show a button that opens a
+// full-screen rotated pad instead. Matches Tailwind's md breakpoint (768px).
+const isMobile = ref(false)
+const mobileSignOpen = ref(false)
+const mobileMedia = window.matchMedia('(max-width: 767px)')
 
 let scanner: Html5Qrcode | null = null
 let pad: SignaturePad | null = null
@@ -153,20 +158,6 @@ function backToScan() {
   void nextTick(() => startCamera())
 }
 
-async function beginSigning() {
-  stage.value = 'sign'
-  await nextTick()
-  const canvas = document.querySelector<HTMLCanvasElement>('#claim-signature')
-  if (!canvas) return
-  setupCanvas(canvas)
-  pad = new SignaturePad(canvas, {
-    minWidth: 1,
-    maxWidth: 3,
-    penColor: '#172033',
-    backgroundColor: 'rgba(0,0,0,0)',
-  })
-}
-
 // Match the canvas backing store to its CSS size so strokes are not blurry.
 function setupCanvas(canvas: HTMLCanvasElement) {
   const ratio = Math.max(1, window.devicePixelRatio || 1)
@@ -176,6 +167,81 @@ function setupCanvas(canvas: HTMLCanvasElement) {
   canvas.height = height * ratio
   const ctx = canvas.getContext('2d')
   ctx?.scale(ratio, ratio)
+}
+
+function createPad(canvas: HTMLCanvasElement): SignaturePad {
+  setupCanvas(canvas)
+  return new SignaturePad(canvas, {
+    minWidth: 1,
+    maxWidth: 3,
+    penColor: '#172033',
+    backgroundColor: 'rgba(0,0,0,0)',
+  })
+}
+
+// The mobile signature canvas is displayed rotated 90° via a CSS transform so
+// the user can sign landscape while the page itself stays portrait. The canvas
+// backing store (and thus the exported PNG) is already landscape with the text
+// upright; only pointer coordinates need remapping, because signature_pad maps
+// them through getBoundingClientRect(), which ignores CSS transforms.
+type SignatureEventLike = { x: number; y: number }
+type PatchablePad = {
+  _pointerEventToSignatureEvent(event: PointerEvent | MouseEvent): SignatureEventLike
+  _touchEventToSignatureEvent(event: TouchEvent): SignatureEventLike
+}
+
+function patchRotatedPad(target: SignaturePad, canvas: HTMLCanvasElement) {
+  const patchable = target as unknown as PatchablePad
+  const pointer = patchable._pointerEventToSignatureEvent.bind(target)
+  const touch = patchable._touchEventToSignatureEvent.bind(target)
+  // rect is the rotated axis-aligned bounding box; rect.width equals the
+  // canvas CSS height. With `rotate(90deg) translateY(-100%)` origin top-left:
+  // screen (sx, sy) -> canvas (sy - rect.top, rect.left + rect.width - sx).
+  const remap = <T extends SignatureEventLike>(se: T): T => {
+    const rect = canvas.getBoundingClientRect()
+    const x = se.y - rect.top
+    const y = rect.left + rect.width - se.x
+    return { ...se, x: x + rect.left, y: y + rect.top }
+  }
+  patchable._pointerEventToSignatureEvent = (event) => remap(pointer(event))
+  patchable._touchEventToSignatureEvent = (event) => remap(touch(event))
+}
+
+// Portrait viewport -> rotated pad; landscape viewport (system auto-rotate
+// kicked in) -> plain pad, matching the non-rotated CSS in that case.
+function initMobilePad() {
+  const canvas = document.querySelector<HTMLCanvasElement>('#claim-signature-mobile')
+  if (!canvas) return
+  pad = createPad(canvas)
+  if (window.innerHeight > window.innerWidth) patchRotatedPad(pad, canvas)
+}
+
+async function beginSigning() {
+  stage.value = 'sign'
+  if (isMobile.value) return // On phones the full-screen pad opens via its own button.
+  await nextTick()
+  const canvas = document.querySelector<HTMLCanvasElement>('#claim-signature')
+  if (!canvas) return
+  pad = createPad(canvas)
+}
+
+async function openMobileSign() {
+  mobileSignOpen.value = true
+  document.body.style.overflow = 'hidden'
+  await nextTick()
+  initMobilePad()
+}
+
+function closeMobileSign() {
+  mobileSignOpen.value = false
+  pad = null
+  document.body.style.overflow = ''
+}
+
+function handleResize() {
+  // Rotating the device / browser chrome changes the canvas CSS size; rebuild
+  // it (which clears the drawing) so strokes stay crisp and aligned.
+  if (mobileSignOpen.value) initMobilePad()
 }
 
 // Crop the drawing to its bounding box and scale down to SIGNATURE_HEIGHT,
@@ -277,16 +343,39 @@ async function confirmSignature() {
 }
 
 watch(stage, (value) => {
-  if (value !== 'sign') pad = null
+  if (value !== 'sign') {
+    pad = null
+    if (mobileSignOpen.value) closeMobileSign()
+  }
 })
 
+// Crossing the md breakpoint while on the sign stage swaps between the inline
+// canvas and the button; re-init whichever pad is now visible.
+watch(isMobile, async (mobile) => {
+  if (stage.value !== 'sign') return
+  pad = null
+  if (mobile) return // On phones the user re-opens the full-screen pad via the button.
+  if (mobileSignOpen.value) closeMobileSign()
+  await beginSigning()
+})
+
+function syncIsMobile() {
+  isMobile.value = mobileMedia.matches
+}
+
 onMounted(() => {
+  syncIsMobile()
+  mobileMedia.addEventListener('change', syncIsMobile)
+  window.addEventListener('resize', handleResize)
   void startCamera()
 })
 
 onBeforeUnmount(() => {
+  mobileMedia.removeEventListener('change', syncIsMobile)
+  window.removeEventListener('resize', handleResize)
   void stopCamera()
   pad = null
+  if (mobileSignOpen.value) closeMobileSign()
 })
 
 function redemptionStatusLabel(status: AdminRedemption['status']) {
@@ -400,16 +489,36 @@ function redemptionStatusLabel(status: AdminRedemption['status']) {
           奖品：{{ lookup?.redemption?.items_summary || '—' }}
         </p>
       </div>
+
+      <!-- 桌面端：内联签名框 -->
       <canvas
+        v-if="!isMobile"
         id="claim-signature"
         class="h-64 w-full touch-none rounded-xl border-2 border-dashed border-slate-300 bg-white dark:border-slate-600"
       />
+
+      <!-- 手机端：内联框太小，改为按钮，点击后全屏横屏签名 -->
+      <button
+        v-else
+        type="button"
+        class="flex w-full flex-col items-center gap-2 rounded-xl border-2 border-dashed border-slate-300 bg-white px-4 py-10 dark:border-slate-600"
+        @click="openMobileSign"
+      >
+        <span class="text-3xl">✍️</span>
+        <span class="text-base font-semibold">点击横屏签名</span>
+        <span class="text-xs text-slate-500 dark:text-slate-400">
+          进入全屏签名页面，请横向持机书写
+        </span>
+      </button>
+
       <div class="flex gap-2">
         <button class="btn-secondary" type="button" @click="backToScan">取消</button>
-        <button class="btn-secondary ml-auto" type="button" @click="clearSignature">清除重写</button>
-        <button class="btn-primary" type="button" :disabled="submitting" @click="confirmSignature">
-          {{ submitting ? '提交中…' : '确认领奖' }}
-        </button>
+        <template v-if="!isMobile">
+          <button class="btn-secondary ml-auto" type="button" @click="clearSignature">清除重写</button>
+          <button class="btn-primary" type="button" :disabled="submitting" @click="confirmSignature">
+            {{ submitting ? '提交中…' : '确认领奖' }}
+          </button>
+        </template>
       </div>
     </div>
 
@@ -421,5 +530,78 @@ function redemptionStatusLabel(status: AdminRedemption['status']) {
       </p>
       <button class="btn-primary mt-5" type="button" @click="backToScan">继续下一位</button>
     </div>
+
+    <!-- 手机端全屏横屏签名 -->
+    <Teleport to="body">
+      <div
+        v-if="mobileSignOpen"
+        class="fixed inset-0 z-50 overflow-hidden bg-slate-100 dark:bg-slate-900"
+      >
+        <!-- 旋转容器：内容按横版排版，再顺时针转 90° 铺满竖屏；导出的画布像素本身
+             就是横版正向，无需二次旋转。横屏视口下（系统自动旋转）取消旋转。 -->
+        <div class="mobile-sign-rotator">
+          <div
+            class="flex items-baseline justify-between gap-4 border-b border-slate-200 px-4 py-2 dark:border-slate-700"
+          >
+            <p class="text-sm font-semibold">
+              请 {{ lookup?.winner.name }} 签字确认领奖
+            </p>
+            <p class="truncate text-xs text-slate-500 dark:text-slate-400">
+              奖品：{{ lookup?.redemption?.items_summary || '—' }}
+            </p>
+          </div>
+          <canvas
+            id="claim-signature-mobile"
+            class="mx-3 my-3 min-h-0 min-w-0 flex-1 touch-none rounded-xl border-2 border-dashed border-slate-300 bg-white dark:border-slate-600"
+          />
+          <div class="flex gap-2 px-4 pb-4">
+            <button class="btn-secondary" type="button" @click="closeMobileSign">取消</button>
+            <button class="btn-secondary ml-auto" type="button" @click="clearSignature">
+              清除重写
+            </button>
+            <button
+              class="btn-primary"
+              type="button"
+              :disabled="submitting"
+              @click="confirmSignature"
+            >
+              {{ submitting ? '提交中…' : '确认领奖' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </section>
 </template>
+
+<style scoped>
+/* 顺时针旋转 90° 铺满竖屏视口：容器按横版尺寸（视口高×宽）排版，经
+   rotate(90deg) translateY(-100%)（origin 左上）后恰好覆盖 inset-0 的父层。 */
+.mobile-sign-rotator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  width: 100vh;
+  height: 100vw;
+  transform-origin: top left;
+  transform: rotate(90deg) translateY(-100%);
+}
+
+@supports (width: 100dvh) {
+  .mobile-sign-rotator {
+    width: 100dvh;
+    height: 100dvw;
+  }
+}
+
+/* 视口已是横版（系统自动旋转开启）时不再旋转，直接铺满。 */
+@media (orientation: landscape) {
+  .mobile-sign-rotator {
+    width: 100%;
+    height: 100%;
+    transform: none;
+  }
+}
+</style>
